@@ -70,8 +70,8 @@ class WorkspaceAssetsTest {
     val sealedVipNameHash = md.digest(bundle.sealedVipName)
       .joinToString("") { "%02x".format(it) }
 
-    assertEquals("4f37abe40b2631d070f6d1a3e573ab1f318874b993adaa2606e7a745f1cb7482", sealedNameHash)
-    assertEquals("3cf1ed9d8b30dc948db12863692722831b145fa5ecafa6c85f48e7b710fff1d0", sealedVipNameHash)
+    assertEquals("e03c1c52a8dc79f41e8fbf11b20a55a04c2f97a8a9271d845a1ba649536421f1", sealedNameHash)
+    assertEquals("ecd1ab40b47d3b6edb1d8a5c8eb43ca1298b052f46415757332bbd1693973fdf", sealedVipNameHash)
   }
 
   @Test
@@ -102,7 +102,7 @@ class WorkspaceAssetsTest {
     assertTrue(kotlinFiles.isNotEmpty())
     kotlinFiles.forEach { file ->
       val text = file.readText()
-      assertFalse("Plaintext Vercel endpoint must never exist in DEX/Kotlin: ${file.path}", text.contains("ariyan-glory-pro-v5.vercel.app"))
+      assertFalse("Plaintext Vercel endpoint must never exist in DEX/Kotlin: ${file.path}", text.contains("ariyan-glory-pro-v5.vercel.app") || text.contains("ariyan-glory-pro-v7.vercel.app"))
       assertFalse("Plaintext Railway login/tokens URL must not exist in DEX/Kotlin: ${file.path}", text.contains("railway.com/login") || text.contains("railway.com/account/tokens"))
       assertFalse("Plaintext Railway GraphQL URL must not exist in DEX/Kotlin: ${file.path}", text.contains("backboard.railway.app"))
       assertFalse("Admin email must not exist in DEX/Kotlin: ${file.path}", text.contains("mdariyan47484"))

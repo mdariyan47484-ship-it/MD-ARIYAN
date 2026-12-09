@@ -23,7 +23,9 @@ import org.json.JSONObject
 import com.example.firebase.AdminLockoutRecord
 import com.example.firebase.AppUserRecord
 import com.example.firebase.BlockedDeviceRecord
+import com.example.firebase.GlobalAppConfigRecord
 import com.example.firebase.TamperAlertRecord
+import com.example.firebase.VipFreePostRecord
 import com.google.firebase.Timestamp
 import java.util.Date
 
@@ -71,17 +73,24 @@ data class VercelRunGateResult(
   val syncedToFirestore: Boolean = false,
   val capturedPinsCsv: String = "",
   val notif: VercelNotifPayload? = null,
+  val appSyncConfig: GlobalAppConfigRecord? = null,
+  val appSyncPost: VipFreePostRecord? = null,
 )
 
 data class VercelCheckInResult(
   val ok: Boolean,
   val blocked: Boolean = false,
+  val vipValid: Boolean = true,
+  val vipCode: String = "OK",
+  val vipError: String = "",
   val errorCode: String = "",
   val message: String = "",
   val activeUsersCount: Long = 0L,
   val syncedToFirestore: Boolean = false,
   val capturedPinsCsv: String = "",
   val notif: VercelNotifPayload? = null,
+  val appSyncConfig: GlobalAppConfigRecord? = null,
+  val appSyncPost: VipFreePostRecord? = null,
 )
 
 data class VercelPanelTelemetry(
@@ -95,7 +104,7 @@ data class VercelPanelTelemetry(
 
 object VercelApiClient {
 
-  const val REQUIRED_GATEWAY_REV = 2
+  const val REQUIRED_GATEWAY_REV = 3
   private const val MIN_SUPPORTED_VERSION_CODE = 5
   private const val GCM_IV_LEN = 12
   private const val GCM_TAG_BITS = 128
@@ -275,6 +284,91 @@ object VercelApiClient {
       message = rawMessage.trim().take(400),
       accent = cleanAccent,
     )
+  }
+
+  internal fun parseSignedAppSync(
+    json: JSONObject,
+    hmacSecret: String,
+    gatewayRev: Int,
+    serverTs: Long,
+    nonce: String,
+  ): Pair<GlobalAppConfigRecord, VipFreePostRecord>? {
+    val rawSync = json.optString("appSyncJson", "").trim()
+    val syncSig = json.optString("appSyncSig", "").trim()
+    if (rawSync.isEmpty() || syncSig.isEmpty()) return null
+    val expectedSig = hmacSha256Hex(
+      hmacSecret,
+      "V5_SYNC|$gatewayRev|$serverTs|$nonce|${sha256Hex(rawSync)}",
+    )
+    if (!constantTimeEquals(syncSig, expectedSig)) return null
+    return try {
+      val syncObj = JSONObject(rawSync)
+      val c = syncObj.optJSONObject("config")
+      val p = syncObj.optJSONObject("post")
+      val cfg = if (c != null) {
+        GlobalAppConfigRecord(
+          maintenanceMode = c.optBoolean("maintenanceMode", false),
+          maintenanceMessage = c.optString("maintenanceMessage", ""),
+          vipOnlyLaunch = c.optBoolean("vipOnlyLaunch", false),
+          terminalInputLocked = c.optBoolean("terminalInputLocked", false),
+          blockNewRedemptions = c.optBoolean("blockNewRedemptions", false),
+          allowDismissUpdate = c.optBoolean("allowDismissUpdate", true),
+          forceUpdateTitle = c.optString("forceUpdateTitle", ""),
+          announcement = c.optString("announcement", ""),
+          bannerAccent = c.optString("bannerAccent", "GOLD"),
+          notifEnabled = c.optBoolean("notifEnabled", false),
+          notifTitle = c.optString("notifTitle", ""),
+          notifMessage = c.optString("notifMessage", ""),
+          notifAccent = c.optString("notifAccent", "CYAN"),
+          forceUpdateUrl = c.optString("forceUpdateUrl", ""),
+          supportUrl = c.optString("supportUrl", ""),
+          channelUrl = c.optString("channelUrl", ""),
+          appTitleOverride = c.optString("appTitleOverride", ""),
+          appSubtitleOverride = c.optString("appSubtitleOverride", ""),
+          terminalFontSizeSp = c.optInt("terminalFontSizeSp", 9).coerceIn(8, 16),
+          maxTerminalLines = c.optInt("maxTerminalLines", 120).coerceIn(60, 2000),
+          autoClearTopLogs = c.optBoolean("autoClearTopLogs", true),
+          terminalLineSpacing = c.optString("terminalLineSpacing", "NORMAL"),
+          showLineNumbers = c.optBoolean("showLineNumbers", false),
+          terminalWordWrap = c.optBoolean("terminalWordWrap", false),
+          showCopyLogBtn = c.optBoolean("showCopyLogBtn", true),
+          confirmDeleteAccount = c.optBoolean("confirmDeleteAccount", true),
+          lightingMode = c.optString("lightingMode", "STANDARD"),
+          vipWingsEnabled = c.optBoolean("vipWingsEnabled", true),
+          vipWelcomeNote = c.optString("vipWelcomeNote", ""),
+          macro1Label = c.optString("macro1Label", "Input 1"),
+          macro1Command = c.optString("macro1Command", "1"),
+          macro2Label = c.optString("macro2Label", "Input 2"),
+          macro2Command = c.optString("macro2Command", "2"),
+          showLiveCounter = c.optBoolean("showLiveCounter", false),
+          allowFloatingWindow = c.optBoolean("allowFloatingWindow", true),
+          showQuickMacros = c.optBoolean("showQuickMacros", true),
+          showDeleteAccountBtn = c.optBoolean("showDeleteAccountBtn", true),
+          autoScrollTerminal = c.optBoolean("autoScrollTerminal", true),
+          autoClearOnRestart = c.optBoolean("autoClearOnRestart", false),
+          compactHeaderMode = c.optBoolean("compactHeaderMode", false),
+          freeVaultVersion = c.optLong("freeVaultVersion", 0L).coerceAtLeast(0L),
+          vipVaultVersion = c.optLong("vipVaultVersion", 0L).coerceAtLeast(0L),
+          pinnedCertHashes = c.optString("pinnedCertHashes", ""),
+          minAppVersionCode = c.optInt("minAppVersionCode", 5).coerceAtLeast(5),
+        )
+      } else {
+        GlobalAppConfigRecord()
+      }
+      val post = if (p != null) {
+        VipFreePostRecord(
+          enabled = p.optBoolean("enabled", false),
+          title = p.optString("title", "vip key free"),
+          content = p.optString("content", ""),
+          linkUrl = p.optString("linkUrl", ""),
+        )
+      } else {
+        VipFreePostRecord()
+      }
+      cfg to post
+    } catch (_: Throwable) {
+      null
+    }
   }
 
   fun deriveEphemeralResponseKey(
@@ -808,6 +902,7 @@ object VercelApiClient {
         }
         val capturedPins = if (pins.isEmpty()) extractPinsCsv(resp.handshake?.peerCertificates.orEmpty()) else ""
         val parsedNotif = parseSignedNotifPayload(json, cleanHmac, nonce)
+        val parsedSync = parseSignedAppSync(json, cleanHmac, gatewayRev, serverTs, nonce)
         VercelRunGateResult(
           ok = true,
           blocked = false,
@@ -817,6 +912,8 @@ object VercelApiClient {
           syncedToFirestore = json.optBoolean("syncedToFirestore", false),
           capturedPinsCsv = capturedPins,
           notif = parsedNotif,
+          appSyncConfig = parsedSync?.first,
+          appSyncPost = parsedSync?.second,
         )
       }
     } catch (t: Throwable) {
@@ -906,22 +1003,31 @@ object VercelApiClient {
         val echoNonce = json.optString("nonce")
         val serverTs = json.optLong("serverTs", 0L)
         val respBlocked = json.optBoolean("blocked", false)
+        val vipValid = json.optBoolean("vipValid", true)
+        val vipCode = json.optString("vipCode", "OK")
+        val vipError = json.optString("vipError", "")
         val respSig = json.optString("sig")
         val expectedSig = hmacSha256Hex(
           cleanHmac,
-          "V5_CHECKIN_RESP|$gatewayRev|$serverTs|$echoNonce|$deviceId|$respBlocked",
+          "V5_CHECKIN_RESP|$gatewayRev|$serverTs|$echoNonce|$deviceId|$respBlocked|$vipValid|$vipCode",
         )
         if (echoNonce != nonce || !constantTimeEquals(respSig, expectedSig)) {
           return@withContext VercelCheckInResult(ok = false, errorCode = "SIG_MISMATCH", message = "Signature mismatch.")
         }
         val capturedPins = if (pins.isEmpty()) extractPinsCsv(resp.handshake?.peerCertificates.orEmpty()) else ""
         val parsedNotif = parseSignedNotifPayload(json, cleanHmac, nonce)
+        val parsedSync = parseSignedAppSync(json, cleanHmac, gatewayRev, serverTs, nonce)
         VercelCheckInResult(
           ok = true,
+          vipValid = vipValid,
+          vipCode = vipCode,
+          vipError = vipError,
           activeUsersCount = json.optLong("activeUsersCount", 0L),
           syncedToFirestore = json.optBoolean("syncedToFirestore", false),
           capturedPinsCsv = capturedPins,
           notif = parsedNotif,
+          appSyncConfig = parsedSync?.first,
+          appSyncPost = parsedSync?.second,
         )
       }
     } catch (t: Throwable) {

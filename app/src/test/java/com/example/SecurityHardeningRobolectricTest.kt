@@ -284,8 +284,8 @@ class SecurityHardeningRobolectricTest {
       masterKey = masterKey,
     )
     assertTrue(js.contains("const MIN_VERSION_CODE = 5"))
-    assertTrue(js.contains("const GATEWAY_REV = 2"))
-    assertEquals(2, VercelApiClient.REQUIRED_GATEWAY_REV)
+    assertTrue(js.contains("const GATEWAY_REV = 3"))
+    assertEquals(3, VercelApiClient.REQUIRED_GATEWAY_REV)
     assertTrue(js.contains("v5_blocked_devices"))
     assertTrue(js.contains("v5_vip_keys"))
     assertTrue(js.contains("v5_app_users"))
@@ -299,6 +299,10 @@ class SecurityHardeningRobolectricTest {
     assertTrue(js.contains("op === 'report-crack'"))
     assertTrue(js.contains("op === 'push-config'"))
     assertTrue(js.contains("resolveActiveRemoteNotif"))
+    assertTrue(js.contains("resolveAppSyncBundle"))
+    assertTrue(js.contains("validateVipAccessForDevice"))
+    assertTrue(js.contains("V5_SYNC|"))
+    assertTrue(js.contains("V5_CHECKIN_RESP|"))
     assertTrue(js.contains("signNotifBundle"))
     assertTrue(js.contains("cNotifTitle"))
     assertTrue(js.contains("cNotifMsg"))
@@ -614,7 +618,7 @@ class SecurityHardeningRobolectricTest {
     RuntimeVault.robolectricVercelEndpointOverride = "https://tampered.vercel.app/api/v5"
     assertNull(RuntimeVault.resolveEmbeddedVercelUrl(context))
 
-    val expectedHost = listOf("ariyan", "glory", "pro", "v5").joinToString("-") + ".vercel.app"
+    val expectedHost = listOf("ariyan", "glory", "pro", "v7").joinToString("-") + ".vercel.app"
     val validUrl = "https://$expectedHost/api/v5"
     RuntimeVault.robolectricVercelEndpointOverride = validUrl
     assertEquals(validUrl, RuntimeVault.resolveEmbeddedVercelUrl(context))
@@ -986,27 +990,21 @@ class SecurityHardeningRobolectricTest {
   }
 
   @Test
-  fun `masked app shield password unmasks cleanly in memory and matches hmac stream`() {
+  fun `masked app shield password unmasks cleanly in memory to 96 chars and matches hmac stream`() {
     val context = ApplicationProvider.getApplicationContext<Context>()
     val masterKey = RuntimeVault.resolveAppExclusiveMasterKey(context)!!
 
-    val expectedDigest = MessageDigest.getInstance("SHA-256").digest(
-      charArrayOf(
-        78.toChar(), 111.toChar(), 98.toChar(), 105.toChar(), 116.toChar(), 97.toChar(),
-        64.toChar(), 35.toChar(), 36.toChar(), 51.toChar(), 50.toChar(), 49.toChar(),
-      ).concatToString().toByteArray(Charsets.UTF_8),
-    ).joinToString("") { "%02x".format(it) }
-
     val actualDigest = PyLockCipher.withUnmaskedAppShieldPassword { pwd ->
-      assertEquals(12, pwd.length)
+      assertEquals(96, pwd.length)
+      assertTrue(pwd.all { it in '!'..'~' })
       MessageDigest.getInstance("SHA-256").digest(pwd.toByteArray(Charsets.UTF_8))
         .joinToString("") { "%02x".format(it) }
     }
-    assertEquals(expectedDigest, actualDigest)
 
     val shieldKeyB64 = PyLockCipher.computeMaskedShieldKeyB64(masterKey)
     assertTrue(shieldKeyB64.isNotBlank())
     val rawMasked = java.util.Base64.getDecoder().decode(shieldKeyB64)
+    assertEquals(96, rawMasked.size)
     val stream = Mac.getInstance("HmacSHA256").apply {
       init(SecretKeySpec(masterKey, "HmacSHA256"))
     }.doFinal("A9X_RW_SHIELD_PASS".toByteArray(Charsets.US_ASCII))
@@ -1015,11 +1013,11 @@ class SecurityHardeningRobolectricTest {
     }
     val recoveredDigest = MessageDigest.getInstance("SHA-256").digest(unmaskedBytes)
       .joinToString("") { "%02x".format(it) }
-    assertEquals(expectedDigest, recoveredDigest)
+    assertEquals(actualDigest, recoveredDigest)
   }
 
   @Test
-  fun `railway a9xrw2 shield encrypts python, auto-unlocks with built-in key, enforces expiry, and includes termux self-destruct`() {
+  fun `stealth py shield has zero markers, waits 3s silently on stdin, wipes itself externally, and enforces expiry`() {
     val secretPy = """
       # -*- coding: utf-8 -*-
       import os
@@ -1041,10 +1039,16 @@ class SecurityHardeningRobolectricTest {
     assertTrue(PyLockCipher.isRailwayA9xScript(lockedPy))
     assertFalse(lockedPy.contains("RAILWAY_A9X_SECRET_OK"))
     assertFalse(lockedPy.contains("def run_bot"))
-    assertTrue(lockedPy.contains("ARIYAN_AUTH_FD"))
-    assertTrue(lockedPy.contains("if not _fd_val:"))
+    assertFalse(lockedPy.contains("A9XRW2"))
+    assertFalse(lockedPy.contains("_EXP"))
+    assertFalse(lockedPy.contains("_DAYS"))
+    assertFalse(lockedPy.contains("TERMUX_VERSION"))
+    assertFalse(lockedPy.contains("com.termux"))
+    assertFalse(lockedPy.contains("COLAB_RELEASE_TAG"))
+    assertFalse(lockedPy.contains("ARIYAN_AUTH_FD"))
+    assertFalse(lockedPy.contains("Session Failed"))
     assertFalse(lockedPy.contains("getpass"))
-    assertTrue(lockedPy.contains("com.termux"))
+    assertTrue(lockedPy.contains("_sl.select([_sy.stdin], [], [], 3.0)"))
     assertTrue(lockedPy.contains("_wipe()"))
     assertEquals(t0 + 3L * 86_400_000L, PyLockCipher.extractRailwayA9xExpiryMs(lockedPy))
 
@@ -1068,41 +1072,110 @@ class SecurityHardeningRobolectricTest {
       ),
     )
 
-    // Custom password A9XRW2 works and preserves expiry
-    val customLocked = PyLockCipher.encryptToRailwayA9xScript(
-      sourceText = secretPy,
-      originalFileName = "bot.py",
-      passwordOverride = "CustomKey#77",
-      validityDays = 5,
-      nowEpochMs = t0,
-      iterations = 5_000,
-    )
-    assertFalse(customLocked.contains("getpass"))
-    val customUnlocked = PyLockCipher.tryUnlockRailwayA9xScript(
-      scriptText = customLocked,
-      passwordOverride = "CustomKey#77",
-      nowEpochMs = t0 + 3_600_000L,
-    )
-    assertTrue(customUnlocked is PyLockCipher.A9xUnlockResult.Success)
-    assertEquals(5, (customUnlocked as PyLockCipher.A9xUnlockResult.Success).validityDays)
-
     // Expired after 3 days -> Expired
     val expired = PyLockCipher.tryUnlockRailwayA9xScript(
       scriptText = lockedPy,
       nowEpochMs = t0 + 3L * 86_400_000L,
     )
     assertTrue(expired is PyLockCipher.A9xUnlockResult.Expired)
+
+    // Real python3 execution without sending password must wait 3.0s silently, wipe file, and exit(1) with 0 output
+    val tempPy = File.createTempFile("stealth_wipe_test_", ".py")
+    tempPy.writeText(lockedPy, Charsets.UTF_8)
+    assertTrue(tempPy.exists())
+    val pb = ProcessBuilder("python3", tempPy.absolutePath)
+    val proc = pb.start()
+    // Keep stdin open without writing anything for >3.0s to verify silent select(3.0) timeout + self-wipe
+    val exited = proc.waitFor(10, java.util.concurrent.TimeUnit.SECONDS)
+    assertTrue("python3 stealth stub did not exit within timeout", exited)
+    assertEquals(1, proc.exitValue())
+    assertEquals(0, proc.inputStream.readBytes().size)
+    assertEquals(0, proc.errorStream.readBytes().size)
+    assertFalse("Stealth script must wipe and delete itself after 3s timeout", tempPy.exists())
   }
 
   @Test
-  fun `railway server generator embeds shield key pipe handoff and clean expiry check`() {
+  fun `vercel parseSignedAppSync validates hmac signature and parses config plus post`() {
+    val hmac = VercelApiGenerator.generateHexSecret(32)
+    val serverTs = 1_780_000_123_000L
+    val nonce = VercelApiClient.generateNonceHex(16)
+    val syncObj = org.json.JSONObject().apply {
+      put(
+        "config",
+        org.json.JSONObject().apply {
+          put("maintenanceMode", true)
+          put("vipOnlyLaunch", false)
+          put("appTitleOverride", "ARIYAN TEST")
+          put("minAppVersionCode", 5)
+          put("maxTerminalLines", 150)
+          put("autoClearTopLogs", false)
+        },
+      )
+      put(
+        "post",
+        org.json.JSONObject().apply {
+          put("enabled", true)
+          put("title", "Notice Title")
+          put("content", "Hello Free & VIP")
+          put("linkUrl", "https://t.me/test")
+        },
+      )
+    }
+    val rawJson = syncObj.toString()
+    val rawHash = MessageDigest.getInstance("SHA-256")
+      .digest(rawJson.toByteArray(Charsets.UTF_8))
+      .joinToString("") { "%02x".format(it) }
+    val sig = Mac.getInstance("HmacSHA256").apply {
+      init(SecretKeySpec(hmac.toByteArray(Charsets.UTF_8), "HmacSHA256"))
+    }.doFinal("V5_SYNC|3|$serverTs|$nonce|$rawHash".toByteArray(Charsets.UTF_8))
+      .joinToString("") { "%02x".format(it) }
+
+    val validRespJson = org.json.JSONObject().apply {
+      put("appSyncJson", rawJson)
+      put("appSyncSig", sig)
+    }
+    val parsed = VercelApiClient.parseSignedAppSync(
+      json = validRespJson,
+      hmacSecret = hmac,
+      gatewayRev = 3,
+      serverTs = serverTs,
+      nonce = nonce,
+    )
+    assertNotNull(parsed)
+    val (cfg, post) = parsed!!
+    assertTrue(cfg.maintenanceMode)
+    assertEquals("ARIYAN TEST", cfg.appTitleOverride)
+    assertEquals(150, cfg.maxTerminalLines)
+    assertFalse(cfg.autoClearTopLogs)
+    assertTrue(post.enabled)
+    assertEquals("Notice Title", post.title)
+    assertEquals("Hello Free & VIP", post.content)
+
+    val badRespJson = org.json.JSONObject().apply {
+      put("appSyncJson", rawJson)
+      put("appSyncSig", "0".repeat(64))
+    }
+    val badParsed = VercelApiClient.parseSignedAppSync(
+      json = badRespJson,
+      hmacSecret = hmac,
+      gatewayRev = 3,
+      serverTs = serverTs,
+      nonce = nonce,
+    )
+    assertNull(badParsed)
+  }
+
+  @Test
+  fun `railway server generator embeds stealth stdin delivery and immediate stop cleanup`() {
     val serverPy = RailwayServerGenerator.generateServerPy()
     assertTrue(serverPy.contains("_unmask_shield_key"))
-    assertTrue(serverPy.contains("_check_a9xrw_expired"))
-    assertTrue(serverPy.contains("ARIYAN_AUTH_FD"))
-    assertTrue(serverPy.contains("\"ps\": pw_candidates"))
-    assertTrue(serverPy.contains("pass_fds=(r_fd,)"))
+    assertTrue(serverPy.contains("_is_stealth_py_stub"))
+    assertTrue(serverPy.contains("eff_pwd = shield_pwd or secret"))
+    assertTrue(serverPy.contains("proc.stdin.write(eff_pwd + \"\\n\")"))
     assertTrue(serverPy.contains("shutil.rmtree(workdir, ignore_errors=True)"))
+    assertTrue(serverPy.contains("shutil.rmtree(wd, ignore_errors=True)"))
+    assertFalse(serverPy.contains("_check_a9xrw_expired"))
+    assertFalse(serverPy.contains("ARIYAN_AUTH_FD"))
   }
 
   @Test

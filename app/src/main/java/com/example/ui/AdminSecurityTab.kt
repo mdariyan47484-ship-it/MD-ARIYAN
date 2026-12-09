@@ -52,13 +52,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
-import com.example.firebase.AdminVaultSecretsStatus
 import com.example.firebase.GlobalAppConfigRecord
 import com.example.firebase.VercelAdminSecrets
 import com.example.firebase.VipAccessState
 import com.example.firebase.VipAndPresenceRepository
 import com.example.firebase.PersonalVaultLoader
-import com.example.network.RailwayServerGenerator
 import com.example.network.VercelApiGenerator
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.JetBrainsMonoFamily
@@ -80,10 +78,6 @@ internal fun AdminSecurityTab(
   isPasswordChanging: Boolean,
   passwordChangeError: String?,
   passwordChangeSuccess: String?,
-  vaultSecretsStatus: AdminVaultSecretsStatus,
-  isVaultSecretsSaving: Boolean,
-  vaultSecretsError: String?,
-  vaultSecretsSuccess: String?,
   vercelAdminSecrets: VercelAdminSecrets,
   vercelVerifyInProgress: Boolean,
   vercelVerifyMessage: String?,
@@ -91,17 +85,13 @@ internal fun AdminSecurityTab(
   currentSigningCertSha256: String,
   onClearPasswordMessages: () -> Unit,
   onChangeOnlinePassword: (currentPassword: String, newPassword: String, confirmPassword: String) -> Unit,
-  onSaveVaultPasswords: (freePassword: String, vipPassword: String, vercelAdminSecret: String) -> Unit,
   onVerifyVercelEndpoint: (rawUrl: String, hmacSecret: String, requestPass: String, adminSecret: String, masterKey: String) -> Unit,
   onSaveVercelDraft: (rawUrl: String, hmacSecret: String, requestPass: String, adminSecret: String, masterKey: String, usingBuiltinPassport: Boolean) -> Unit,
   onResetVercelToBuiltinPassport: (currentUrl: String) -> Unit,
   onClearVercelVerifyMessages: () -> Unit,
   onPinCurrentApkSignature: () -> Unit,
   onClearPinnedSignatures: () -> Unit,
-  onClearVaultSecretMessages: () -> Unit,
   onOpenFileLockTab: () -> Unit,
-  onSaveRailwayConfig: (runnerUrl: String, runnerImage: String, runnerRepo: String) -> Unit,
-  onDisconnectRailwaySession: () -> Unit,
   onShowNotice: (String) -> Unit,
   onSignOutAdmin: () -> Unit,
 ) {
@@ -110,10 +100,6 @@ internal fun AdminSecurityTab(
   var newPass by remember { mutableStateOf("") }
   var confirmPass by remember { mutableStateOf("") }
   var showPass by remember { mutableStateOf(false) }
-
-  var freeArchivePass by remember { mutableStateOf(vaultSecretsStatus.freePassword) }
-  var vipArchivePass by remember { mutableStateOf(vaultSecretsStatus.vipPassword) }
-  var showVaultArchivePass by remember { mutableStateOf(false) }
 
   var vercelUrlInput by remember {
     mutableStateOf(globalConfig.vercelApiUrl.ifBlank { vercelAdminSecrets.endpointUrl })
@@ -144,17 +130,6 @@ internal fun AdminSecurityTab(
   }
   var showVercelSecrets by remember { mutableStateOf(false) }
   var showAdvancedVercelKeys by remember { mutableStateOf(false) }
-
-  var railwayUrlInput by remember(globalConfig.railwayRunnerUrl) {
-    mutableStateOf(globalConfig.railwayRunnerUrl)
-  }
-  var railwayImageInput by remember(globalConfig.railwayRunnerImage) {
-    mutableStateOf(globalConfig.railwayRunnerImage)
-  }
-  var railwayRepoInput by remember(globalConfig.railwayRunnerRepo) {
-    mutableStateOf(globalConfig.railwayRunnerRepo)
-  }
-  var selectedBlueprintTab by remember { mutableStateOf(0) }
 
   val personalCfg = remember(context) { PersonalVaultLoader.loadVerifiedConfig(context) }
   val firebaseProjectId = remember(context, personalCfg) {
@@ -208,14 +183,6 @@ internal fun AdminSecurityTab(
     }
   }
 
-  LaunchedEffect(vaultSecretsStatus.freePassword, vaultSecretsStatus.vipPassword) {
-    if (vaultSecretsStatus.freePassword.isNotBlank() && freeArchivePass.isBlank()) {
-      freeArchivePass = vaultSecretsStatus.freePassword
-    }
-    if (vaultSecretsStatus.vipPassword.isNotBlank() && vipArchivePass.isBlank()) {
-      vipArchivePass = vaultSecretsStatus.vipPassword
-    }
-  }
 
   LaunchedEffect(
     globalConfig.vercelApiUrl,
@@ -304,8 +271,6 @@ internal fun AdminSecurityTab(
               appendLine("Script Encryption: PYLOCK01 PBKDF2-HMAC-SHA256 (200,000 iters) + HMAC Stream")
               appendLine("Telemetry Mode: V5 On-Demand (0 Live Listeners)")
               appendLine("Vercel Gateway: ${if (isVercelVerified) "${globalConfig.vercelApiUrl} (TLS Pinned)" else "Not verified"}")
-              appendLine("Free Vault Version: v${vaultSecretsStatus.freeVaultVersion} (${if (vaultSecretsStatus.hasFreePassword) "Configured" else "Unset"})")
-              appendLine("VIP Vault Version: v${vaultSecretsStatus.vipVaultVersion} (${if (vaultSecretsStatus.hasVipPassword) "Configured" else "Unset"})")
               appendLine("APK Signature Lock: ${if (isSignatureLocked) "LOCKED (${pinnedList.joinToString()})" else "OPEN"}")
               appendLine("VIP Keys: $openKeysCount open / $totalKeysCount total")
               appendLine("Blocked Devices: $blockedDevicesCount")
@@ -759,311 +724,6 @@ internal fun AdminSecurityTab(
     Surface(
       color = MaterialTheme.colorScheme.surfaceContainerLowest,
       shape = RoundedCornerShape(16.dp),
-      border = BorderStroke(1.dp, NeonEmerald.copy(alpha = 0.55f)),
-      modifier = Modifier.fillMaxWidth(),
-    ) {
-      Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.SpaceBetween,
-          verticalAlignment = Alignment.CenterVertically,
-        ) {
-          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Icon(AppIcons.CloudDone, contentDescription = null, tint = NeonEmerald, modifier = Modifier.size(16.dp))
-            Text(
-              text = "Railway Cloud Runner Server",
-              style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-              color = NeonEmerald,
-            )
-          }
-          Surface(
-            color = if (globalConfig.railwayRunnerUrl.isNotBlank() || globalConfig.railwayRunnerImage.isNotBlank() || globalConfig.railwayRunnerRepo.isNotBlank()) {
-              NeonEmerald.copy(alpha = 0.16f)
-            } else {
-              SignalAmber.copy(alpha = 0.16f)
-            },
-            shape = RoundedCornerShape(999.dp),
-            border = BorderStroke(
-              0.8.dp,
-              if (globalConfig.railwayRunnerUrl.isNotBlank() || globalConfig.railwayRunnerImage.isNotBlank() || globalConfig.railwayRunnerRepo.isNotBlank()) {
-                NeonEmerald.copy(alpha = 0.6f)
-              } else {
-                SignalAmber.copy(alpha = 0.6f)
-              },
-            ),
-          ) {
-            Text(
-              text = if (globalConfig.railwayRunnerUrl.isNotBlank()) "CLOUD ACTIVE" else "BLUEPRINT READY",
-              style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, fontWeight = FontWeight.ExtraBold),
-              color = if (globalConfig.railwayRunnerUrl.isNotBlank()) NeonEmerald else SignalAmber,
-              modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-            )
-          }
-        }
-
-        Text(
-          text = "Configure your hosted Railway.com Python runner URL or container image/GitHub repo for automatic user provisioning. Zero Python modules are installed on user phones.",
-          style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-
-        OutlinedTextField(
-          value = railwayUrlInput,
-          onValueChange = { railwayUrlInput = it },
-          singleLine = true,
-          label = { Text("Railway Runner URL (https://...up.railway.app)", fontSize = 11.5.sp) },
-          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next),
-          textStyle = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 11.5.sp),
-          shape = RoundedCornerShape(12.dp),
-          modifier = Modifier.fillMaxWidth().testTag("admin_railway_url_input"),
-        )
-
-        OutlinedTextField(
-          value = railwayImageInput,
-          onValueChange = { railwayImageInput = it },
-          singleLine = true,
-          label = { Text("Auto-Deploy Docker Image (Optional)", fontSize = 11.5.sp) },
-          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, imeAction = ImeAction.Next),
-          textStyle = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 11.5.sp),
-          shape = RoundedCornerShape(12.dp),
-          modifier = Modifier.fillMaxWidth().testTag("admin_railway_image_input"),
-        )
-
-        OutlinedTextField(
-          value = railwayRepoInput,
-          onValueChange = { railwayRepoInput = it },
-          singleLine = true,
-          label = { Text("Auto-Deploy GitHub Repo (Optional, owner/repo)", fontSize = 11.5.sp) },
-          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, imeAction = ImeAction.Done),
-          textStyle = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 11.5.sp),
-          shape = RoundedCornerShape(12.dp),
-          modifier = Modifier.fillMaxWidth().testTag("admin_railway_repo_input"),
-        )
-
-        Button(
-          onClick = { onSaveRailwayConfig(railwayUrlInput, railwayImageInput, railwayRepoInput) },
-          shape = RoundedCornerShape(999.dp),
-          colors = ButtonDefaults.buttonColors(containerColor = NeonEmerald, contentColor = Color(0xFF03170E)),
-          modifier = Modifier.fillMaxWidth().height(48.dp).testTag("admin_railway_save_btn"),
-        ) {
-          Text("Save Railway Runner Settings", style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold))
-        }
-
-        val blueprintFiles = listOf(
-          RailwayServerGenerator.FILE_SERVER_PY,
-          RailwayServerGenerator.FILE_REQUIREMENTS,
-          RailwayServerGenerator.FILE_DOCKERFILE,
-        )
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-          blueprintFiles.forEachIndexed { idx, fileName ->
-            val selected = selectedBlueprintTab == idx
-            OutlinedButton(
-              onClick = { selectedBlueprintTab = idx },
-              shape = RoundedCornerShape(999.dp),
-              border = BorderStroke(1.dp, if (selected) ElectricCyan else ElectricCyan.copy(alpha = 0.3f)),
-              colors = ButtonDefaults.outlinedButtonColors(
-                containerColor = if (selected) ElectricCyan.copy(alpha = 0.16f) else Color.Transparent,
-                contentColor = if (selected) ElectricCyan else MaterialTheme.colorScheme.onSurfaceVariant,
-              ),
-              modifier = Modifier.weight(1f).height(38.dp),
-            ) {
-              Text(
-                text = fileName,
-                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp, fontWeight = FontWeight.Bold),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-              )
-            }
-          }
-        }
-
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-          OutlinedButton(
-            onClick = {
-              val (label, content) = when (selectedBlueprintTab) {
-                0 -> RailwayServerGenerator.FILE_SERVER_PY to RailwayServerGenerator.generateServerPy()
-                1 -> RailwayServerGenerator.FILE_REQUIREMENTS to RailwayServerGenerator.generateRequirementsTxt()
-                else -> RailwayServerGenerator.FILE_DOCKERFILE to RailwayServerGenerator.generateDockerfile()
-              }
-              copyAdminText(context, label, content)
-              onShowNotice("Copied $label for Railway deployment!")
-            },
-            shape = RoundedCornerShape(999.dp),
-            border = BorderStroke(1.dp, ElectricCyan),
-            colors = ButtonDefaults.outlinedButtonColors(contentColor = ElectricCyan),
-            modifier = Modifier.weight(1f).height(44.dp).testTag("admin_railway_copy_code_btn"),
-          ) {
-            Icon(AppIcons.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
-            Spacer(modifier = Modifier.width(6.dp))
-            Text("Copy Selected File", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold))
-          }
-
-          OutlinedButton(
-            onClick = {
-              onDisconnectRailwaySession()
-              onShowNotice("Cleared device Railway API session.")
-            },
-            shape = RoundedCornerShape(999.dp),
-            border = BorderStroke(1.dp, SignalAmber),
-            colors = ButtonDefaults.outlinedButtonColors(contentColor = SignalAmber),
-            modifier = Modifier.height(44.dp).testTag("admin_railway_reset_session_btn"),
-          ) {
-            Text("Reset Session", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold))
-          }
-        }
-      }
-    }
-
-    Surface(
-      color = MaterialTheme.colorScheme.surfaceContainerLowest,
-      shape = RoundedCornerShape(16.dp),
-      border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.5f)),
-      modifier = Modifier.fillMaxWidth(),
-    ) {
-      Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.SpaceBetween,
-          verticalAlignment = Alignment.CenterVertically,
-        ) {
-          Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            modifier = Modifier.weight(1f),
-          ) {
-            Icon(AppIcons.Key, contentDescription = null, tint = ElectricCyan, modifier = Modifier.size(16.dp))
-            Text(
-              text = "GitHub Encrypted Archive Vault Passwords",
-              style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-              color = ElectricCyan,
-            )
-          }
-          IconButton(onClick = { showVaultArchivePass = !showVaultArchivePass }) {
-            Icon(
-              imageVector = if (showVaultArchivePass) AppIcons.VisibilityOff else AppIcons.Visibility,
-              contentDescription = "Toggle archive password visibility",
-              tint = ElectricCyan,
-            )
-          }
-        }
-
-        Text(
-          text = "Both File 1 (Free) and File 2 (VIP) passwords live strictly on Firebase server (never saved on user devices). They automatically unlock both encrypted ZIPs and PYLOCK01-protected .py scripts in RAM.",
-          style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-          VaultSlotStatusChip(
-            title = "File 1 (Free)",
-            configured = vaultSecretsStatus.hasFreePassword,
-            version = vaultSecretsStatus.freeVaultVersion,
-            modifier = Modifier.weight(1f),
-          )
-          VaultSlotStatusChip(
-            title = "File 2 (VIP)",
-            configured = vaultSecretsStatus.hasVipPassword,
-            version = vaultSecretsStatus.vipVaultVersion,
-            modifier = Modifier.weight(1f),
-          )
-        }
-
-        OutlinedTextField(
-          value = freeArchivePass,
-          onValueChange = {
-            freeArchivePass = it
-            if (vaultSecretsError != null || vaultSecretsSuccess != null) onClearVaultSecretMessages()
-          },
-          singleLine = true,
-          enabled = !isVaultSecretsSaving,
-          label = { Text("File 1 — Free GitHub Archive Password", fontSize = 11.5.sp) },
-          visualTransformation = if (showVaultArchivePass) VisualTransformation.None else PasswordVisualTransformation(),
-          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Next),
-          textStyle = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 12.5.sp),
-          shape = RoundedCornerShape(12.dp),
-          modifier = Modifier.fillMaxWidth().testTag("admin_free_archive_pass_input"),
-        )
-
-        OutlinedTextField(
-          value = vipArchivePass,
-          onValueChange = {
-            vipArchivePass = it
-            if (vaultSecretsError != null || vaultSecretsSuccess != null) onClearVaultSecretMessages()
-          },
-          singleLine = true,
-          enabled = !isVaultSecretsSaving,
-          label = { Text("File 2 — VIP GitHub Archive Password", fontSize = 11.5.sp) },
-          visualTransformation = if (showVaultArchivePass) VisualTransformation.None else PasswordVisualTransformation(),
-          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
-          textStyle = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 12.5.sp),
-          shape = RoundedCornerShape(12.dp),
-          modifier = Modifier.fillMaxWidth().testTag("admin_vip_archive_pass_input"),
-        )
-
-        AnimatedVisibility(visible = !vaultSecretsError.isNullOrBlank()) {
-          Surface(
-            color = SignalCrimson.copy(alpha = 0.14f),
-            shape = RoundedCornerShape(10.dp),
-            border = BorderStroke(1.dp, SignalCrimson.copy(alpha = 0.5f)),
-            modifier = Modifier.fillMaxWidth(),
-          ) {
-            Row(
-              modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-              Icon(AppIcons.ErrorOutline, contentDescription = null, tint = SignalCrimson, modifier = Modifier.size(16.dp))
-              Text(vaultSecretsError.orEmpty(), style = MaterialTheme.typography.labelSmall, color = SignalCrimson)
-            }
-          }
-        }
-
-        AnimatedVisibility(visible = !vaultSecretsSuccess.isNullOrBlank()) {
-          Surface(
-            color = NeonEmerald.copy(alpha = 0.14f),
-            shape = RoundedCornerShape(10.dp),
-            border = BorderStroke(1.dp, NeonEmerald.copy(alpha = 0.5f)),
-            modifier = Modifier.fillMaxWidth(),
-          ) {
-            Row(
-              modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-              Icon(Icons.Default.CheckCircle, contentDescription = null, tint = NeonEmerald, modifier = Modifier.size(16.dp))
-              Text(vaultSecretsSuccess.orEmpty(), style = MaterialTheme.typography.labelSmall, color = NeonEmerald)
-            }
-          }
-        }
-
-        Button(
-          onClick = { onSaveVaultPasswords(freeArchivePass, vipArchivePass, vercelAdminSecretInput) },
-          enabled = !isVaultSecretsSaving,
-          shape = RoundedCornerShape(999.dp),
-          colors = ButtonDefaults.buttonColors(containerColor = ElectricCyan, contentColor = Color(0xFF02131A)),
-          modifier = Modifier.fillMaxWidth().height(48.dp).testTag("admin_save_vault_passwords_btn"),
-        ) {
-          if (isVaultSecretsSaving) {
-            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Color(0xFF02131A))
-            Spacer(modifier = Modifier.width(6.dp))
-          }
-          Text("Save & Sync Vault Passwords", style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold))
-        }
-      }
-    }
-
-    Surface(
-      color = MaterialTheme.colorScheme.surfaceContainerLowest,
-      shape = RoundedCornerShape(16.dp),
       border = BorderStroke(1.dp, RoyalGold.copy(alpha = 0.55f)),
       modifier = Modifier.fillMaxWidth(),
     ) {
@@ -1079,7 +739,7 @@ internal fun AdminSecurityTab(
           }
         }
         Text(
-          text = "Upload, lock, and unlock any file (.py, .zip, or custom files) using File 1, File 2, or custom passwords from the dedicated File Lock tab.",
+          text = "Upload, lock, and unlock any file (.py, .zip, or custom files) using App-Only or custom passwords from the dedicated File Lock tab.",
           style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -1311,41 +971,6 @@ internal fun AdminSecurityTab(
       Text("Sign Out Admin", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold))
     }
     Spacer(modifier = Modifier.height(12.dp))
-  }
-}
-
-@Composable
-private fun VaultSlotStatusChip(
-  title: String,
-  configured: Boolean,
-  version: Long,
-  modifier: Modifier = Modifier,
-) {
-  val accent = if (configured) NeonEmerald else SignalAmber
-  Surface(
-    color = accent.copy(alpha = 0.12f),
-    shape = RoundedCornerShape(10.dp),
-    border = BorderStroke(0.9.dp, accent.copy(alpha = 0.45f)),
-    modifier = modifier,
-  ) {
-    Column(
-      modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-      verticalArrangement = Arrangement.spacedBy(2.dp),
-    ) {
-      Text(
-        text = title,
-        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-        color = accent,
-      )
-      Text(
-        text = if (configured) "v$version · Active" else "Not Configured",
-        fontFamily = JetBrainsMonoFamily,
-        fontSize = 10.sp,
-        color = accent.copy(alpha = 0.9f),
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-      )
-    }
   }
 }
 

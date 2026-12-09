@@ -294,3 +294,17 @@ sealed class PostStartWatchdogResult {
   data class VipInvalid(val reason: String) : PostStartWatchdogResult()
   data class Unreachable(val reason: String) : PostStartWatchdogResult()
 }
+
+data class VercelNormalSyncOutcome(
+  val ok: Boolean = false,
+  val blocked: Boolean = false,
+  val blockReason: String = "",
+  val vipValid: Boolean = true,
+  val vipCode: String = "OK",
+  val vipError: String = "",
+  val config: GlobalAppConfigRecord? = null,
+  val post: VipFreePostRecord? = null,
+  val notif: VercelNotifPayload? = null,
+  val errorMessage: String = "",
+)
+

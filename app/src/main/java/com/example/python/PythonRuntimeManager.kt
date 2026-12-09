@@ -650,7 +650,7 @@ object PythonRuntimeManager {
     slotId: Int,
     sealedBytes: ByteArray,
   ): String? {
-    val expectedEpDigest = hexToBytes("af675b22e3280c7f210f776aa049db00bdbc289d2145508b35dcd3b51626cc8e")
+    val expectedEpDigest = hexToBytes("340b3801a2162043179d4120c5625f1948d1816050ed20228a26d5ce63215e6a")
     val epDigest = sha256(endpoints.joinToString("|").toByteArray(Charsets.UTF_8))
     if (!MessageDigest.isEqual(epDigest, expectedEpDigest)) return null
 

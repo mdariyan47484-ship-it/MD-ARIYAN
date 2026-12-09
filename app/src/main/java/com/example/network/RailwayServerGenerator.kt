@@ -166,16 +166,19 @@ def _unmask_shield_key(shield_b64: str, app_key: bytes) -> str:
         return ""
 
 
-def _check_a9xrw_expired(data: bytes, now_ms: int) -> bool:
-    if b"A9XRW2" not in data:
-        return False
-    txt = data.decode("utf-8", errors="ignore")
-    m = re.search(r"_[0-9a-f]{4}_EXP\s*=\s*(\d+)", txt)
-    if not m:
-        return False
-    exp = int(m.group(1))
-    eff_now = int(now_ms) if now_ms and int(now_ms) > 0 else int(time.time() * 1000)
-    return exp > 0 and eff_now >= exp
+_STEALTH_VARS_RE = re.compile(
+    r"_([0-9a-f]{4})_S1\s*=\s*['\"][0-9a-fA-F]{32}['\"][\s\S]*?"
+    r"_\1_S2\s*=\s*['\"][0-9a-fA-F]{32}['\"][\s\S]*?"
+    r"_\1_IV\s*=\s*['\"][0-9a-fA-F]{24}['\"][\s\S]*?"
+    r"_\1_HT\s*=\s*['\"][0-9a-fA-F]{24}['\"][\s\S]*?"
+    r"_\1_IT\s*=\s*\d+[\s\S]*?"
+    r"_\1_BIN\s*=\s*['\"][A-Za-z0-9+/=]+['\"]"
+)
+_STEALTH_WAIT_RE = re.compile(r"_sl\.select\(\s*\[_sy\.stdin\]\s*,\s*\[\s*\]\s*,\s*\[\s*\]\s*,\s*3\.0\s*\)")
+
+
+def _is_stealth_py_stub(text: str) -> bool:
+    return bool(text and _STEALTH_VARS_RE.search(text) and _STEALTH_WAIT_RE.search(text))
 
 
 def _is_a9x_v7(raw: bytes, mk: bytes) -> bool:
@@ -316,8 +319,6 @@ def _unpack_into_workspace(workdir: Path, payload: bytes, secret: str, shield_pw
                     data = dec
                     if oname:
                         out_path = out_path.parent / os.path.basename(oname)
-                elif rel.lower().endswith(".py") and _check_a9xrw_expired(data, now_ms):
-                    return "EXPIRED"
                 elif rel.lower().endswith(".py") and b"PYLOCK01" in data:
                     data = _unlock_pylock_script(data, secret, shield_pwd) or data
                 out_path.write_bytes(data)
@@ -329,8 +330,6 @@ def _unpack_into_workspace(workdir: Path, payload: bytes, secret: str, shield_pw
             cur = dec
             if oname:
                 cur_name = oname
-        if _check_a9xrw_expired(cur, now_ms):
-            return "EXPIRED"
         if b"PYLOCK01" in cur:
             cur = _unlock_pylock_script(cur, secret, shield_pwd) or cur
         target = workdir / os.path.basename(cur_name or "main.py")
@@ -456,16 +455,13 @@ def session_start():
         "lock": threading.Lock(),
     }
 
-    r_fd, w_fd = os.pipe()
-    pw_candidates = []
-    for cand in (secret, shield_pwd):
-        if cand and cand not in pw_candidates:
-            pw_candidates.append(cand)
-    eff_pwd = pw_candidates[0] if pw_candidates else ""
-    eff_ts = max(int(now_ms or 0), int(time.time() * 1000))
-    os.write(w_fd, json.dumps({"p": eff_pwd, "ps": pw_candidates, "ts": eff_ts}).encode("utf-8"))
-    os.close(w_fd)
-    env = {**os.environ, "PYTHONUNBUFFERED": "1", "TERM": "xterm-256color", "ARIYAN_AUTH_FD": str(r_fd)}
+    entry_txt = ""
+    try:
+        entry_txt = entry.read_text(encoding="utf-8", errors="ignore")
+    except Exception:
+        entry_txt = ""
+    eff_pwd = shield_pwd or secret
+    env = {**os.environ, "PYTHONUNBUFFERED": "1", "TERM": "xterm-256color"}
 
     proc = subprocess.Popen(
         [sys.executable, "-u", str(entry)],
@@ -475,10 +471,14 @@ def session_start():
         stderr=subprocess.STDOUT,
         text=True,
         bufsize=1,
-        pass_fds=(r_fd,),
         env=env,
     )
-    os.close(r_fd)
+    if eff_pwd and _is_stealth_py_stub(entry_txt) and proc.stdin:
+        try:
+            proc.stdin.write(eff_pwd + "\n")
+            proc.stdin.flush()
+        except Exception:
+            pass
     sess["proc"] = proc
 
     def _read_stdout():
@@ -557,12 +557,25 @@ def session_stop():
     body = request.get_json(silent=True) or {}
     sid = str(body.get("sessionId", ""))
     with _SESSIONS_LOCK:
-        sess = _SESSIONS.get(sid)
-    if sess and sess.get("proc"):
-        try:
-            sess["proc"].terminate()
-        except Exception:
-            pass
+        sess = _SESSIONS.pop(sid, None)
+    if sess:
+        proc = sess.get("proc")
+        if proc:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+        with sess["lock"]:
+            sess["running"] = False
+            sess["waitingInput"] = False
+        wd = sess.get("workdir")
+        if wd:
+            shutil.rmtree(wd, ignore_errors=True)
     return jsonify({"ok": True})
 
 

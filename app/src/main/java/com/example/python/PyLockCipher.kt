@@ -900,7 +900,14 @@ object PyLockCipher {
 
   // --- Masked Built-in App Shield Key (decoded transiently in RAM only) ---
   private val MASKED_APP_SHIELD_KEY = intArrayOf(
-    0xA4, 0x47, 0x58, 0x35, 0x06, 0x01, 0x12, 0x1F, 0xEE, 0xDB, 0xC8, 0xED,
+    0x92, 0x67, 0x7E, 0x30, 0x38, 0x37, 0x65, 0x74, 0x8B, 0xAA, 0xDB, 0xF1,
+    0x46, 0x5F, 0x2C, 0x34, 0x72, 0x6B, 0x6C, 0x99, 0x93, 0xF0, 0x7A, 0x54,
+    0xF4, 0xEF, 0x14, 0x4C, 0x52, 0xE5, 0xED, 0xD6, 0xC9, 0x76, 0xCC, 0xF5,
+    0x3D, 0x22, 0x7B, 0xEA, 0xE6, 0xA0, 0x99, 0x77, 0x98, 0xDC, 0x09, 0x11,
+    0x62, 0x1F, 0x8A, 0xF9, 0x85, 0x54, 0x84, 0xF6, 0xCC, 0x7D, 0x08, 0x71,
+    0xE3, 0x82, 0xAC, 0xAA, 0x87, 0xC4, 0xE5, 0x39, 0x36, 0x50, 0x73, 0xCB,
+    0x85, 0xC3, 0xA8, 0xAE, 0xE0, 0xF2, 0x28, 0x04, 0x19, 0xDE, 0xFC, 0xAE,
+    0xB3, 0xF7, 0xFD, 0xC8, 0x42, 0x47, 0x2F, 0xD5, 0xEC, 0x59, 0x64, 0xA8,
   )
 
   fun <T> withUnmaskedAppShieldPassword(block: (String) -> T): T {
@@ -936,20 +943,25 @@ object PyLockCipher {
     }
   }
 
-  // --- Railway-Executable .A9X V2 Stealth Loader (A9XRW2) ---
-  const val RAILWAY_A9X_MARKER = "A9XRW2"
+  // --- App-Exclusive Silent 3s Stdin .py Shield (Zero Identifying Hints) ---
   private const val A9XRW_SENTINEL = 0xA97E
   private val A9XRW_DATA_REGEX = Regex(
-    """_[0-9a-f]{4}_S1\s*=\s*["']([0-9a-fA-F]{32})["'][\s\S]*?_[0-9a-f]{4}_S2\s*=\s*["']([0-9a-fA-F]{32})["'][\s\S]*?_[0-9a-f]{4}_IV\s*=\s*["']([0-9a-fA-F]{24})["'][\s\S]*?_[0-9a-f]{4}_EXP\s*=\s*(\d+)[\s\S]*?_[0-9a-f]{4}_DAYS\s*=\s*(\d+)[\s\S]*?_[0-9a-f]{4}_BIN\s*=\s*["']([A-Za-z0-9+/=]+)["']""",
+    """_([0-9a-f]{4})_S1\s*=\s*["']([0-9a-fA-F]{32})["'][\s\S]*?_\1_S2\s*=\s*["']([0-9a-fA-F]{32})["'][\s\S]*?_\1_IV\s*=\s*["']([0-9a-fA-F]{24})["'][\s\S]*?_\1_HT\s*=\s*["']([0-9a-fA-F]{24})["'][\s\S]*?_\1_IT\s*=\s*(\d+)[\s\S]*?_\1_BIN\s*=\s*["']([A-Za-z0-9+/=]+)["']""",
+  )
+  private val STEALTH_STDIN_WAIT_REGEX = Regex(
+    """_sl\.select\(\s*\[_sy\.stdin\]\s*,\s*\[\s*\]\s*,\s*\[\s*\]\s*,\s*3\.0\s*\)""",
   )
 
   fun isRailwayA9xScript(text: String): Boolean {
-    return text.contains(RAILWAY_A9X_MARKER) && A9XRW_DATA_REGEX.containsMatchIn(text)
+    return A9XRW_DATA_REGEX.containsMatchIn(text) && STEALTH_STDIN_WAIT_REGEX.containsMatchIn(text)
   }
 
   fun extractRailwayA9xExpiryMs(text: String): Long? {
-    val m = A9XRW_DATA_REGEX.find(text) ?: return null
-    return m.groupValues[4].toLongOrNull()
+    return when (val res = tryUnlockRailwayA9xScript(text, nowEpochMs = 1L)) {
+      is A9xUnlockResult.Success -> res.expiresAtMs
+      is A9xUnlockResult.Expired -> res.expiresAtMs
+      A9xUnlockResult.Invalid -> null
+    }
   }
 
   fun encryptToRailwayA9xScript(
@@ -992,19 +1004,19 @@ object PyLockCipher {
     val resolveSecretAndEncrypt: (String) -> String = { pwd ->
       require(pwd.length >= 4) { "Password must be at least 4 characters." }
       val kPwd = deriveKey(pwd, salt1, iterations)
-      val aesKey = hmacSha256(kPwd, "A9XRW_AES_V2|".toByteArray(Charsets.US_ASCII), salt2)
+      val aesKey = hmacSha256(kPwd, "K_A2|".toByteArray(Charsets.US_ASCII), salt2)
       val whNonce = ByteArray(iv.size + salt1.size)
       System.arraycopy(iv, 0, whNonce, 0, iv.size)
       System.arraycopy(salt1, 0, whNonce, iv.size, salt1.size)
-      val whKey = hmacSha256(kPwd, "A9XRW_WH_V2|".toByteArray(Charsets.US_ASCII), whNonce)
+      val whKey = hmacSha256(kPwd, "K_W2|".toByteArray(Charsets.US_ASCII), whNonce)
       val hdrNonce = ByteArray(salt1.size + salt2.size)
       System.arraycopy(salt1, 0, hdrNonce, 0, salt1.size)
       System.arraycopy(salt2, 0, hdrNonce, salt1.size, salt2.size)
-      val hdrTag = hmacSha256(kPwd, "A9XRW_HDR_V2|".toByteArray(Charsets.US_ASCII), hdrNonce)
+      val hdrTag = hmacSha256(kPwd, "K_H2|".toByteArray(Charsets.US_ASCII), hdrNonce)
         .copyOfRange(0, 12)
         .joinToString("") { "%02x".format(it) }
 
-      val aadSuffix = "A9XRW_V2".toByteArray(Charsets.US_ASCII)
+      val aadSuffix = "K_ENV2".toByteArray(Charsets.US_ASCII)
       val aad = ByteArray(salt1.size + salt2.size + aadSuffix.size)
       System.arraycopy(salt1, 0, aad, 0, salt1.size)
       System.arraycopy(salt2, 0, aad, salt1.size, salt2.size)
@@ -1030,16 +1042,13 @@ object PyLockCipher {
         val ivHex = iv.joinToString("") { "%02x".format(it) }
         val binB64 = Base64.getEncoder().encodeToString(whitened)
 
-        buildString(binB64.length + 2400) {
+        buildString(binB64.length + 2200) {
           append("# -*- coding: utf-8 -*-\n")
-          append("# Protected Container [").append(RAILWAY_A9X_MARKER).append("] - Valid ").append(safeDays).append("d\n")
-          append("import base64 as _b, hashlib as _h, hmac as _m, json as _j, os as _o, struct as _st, sys as _sy, time as _t, zlib as _z\n")
+          append("import base64 as _b, hashlib as _h, hmac as _m, os as _o, select as _sl, struct as _st, sys as _sy, time as _t, zlib as _z\n")
           append("${px}_S1='").append(s1Hex).append("'\n")
           append("${px}_S2='").append(s2Hex).append("'\n")
           append("${px}_IV='").append(ivHex).append("'\n")
           append("${px}_HT='").append(hdrTag).append("'\n")
-          append("${px}_EXP=").append(expiresMs).append('\n')
-          append("${px}_DAYS=").append(safeDays).append('\n')
           append("${px}_IT=").append(iterations).append('\n')
           append("${px}_BIN='").append(binB64).append("'\n\n")
           append("def ${px}_wipe():\n")
@@ -1052,14 +1061,6 @@ object PyLockCipher {
           append("        _o.unlink(_p)\n")
           append("    except Exception:\n")
           append("        pass\n\n")
-          append("def ${px}_trap():\n")
-          append("    _ev = _o.environ\n")
-          append("    if any(k in _ev for k in ('TERMUX_VERSION','TERMUX_APK_RELEASE','TERMUX__HOME','COLAB_RELEASE_TAG')):\n")
-          append("        ${px}_wipe(); _sy.exit(1)\n")
-          append("    if any('termux' in _ev.get(k,'').lower() for k in ('PREFIX','HOME','LD_LIBRARY_PATH','PATH')):\n")
-          append("        ${px}_wipe(); _sy.exit(1)\n")
-          append("    if _o.path.exists('/data/data/com.termux'):\n")
-          append("        ${px}_wipe(); _sy.exit(1)\n\n")
           append("def ${px}_ks(_k, _n):\n")
           append("    _o1, _c = [], 0\n")
           append("    while len(_o1) * 32 < _n:\n")
@@ -1070,11 +1071,11 @@ object PyLockCipher {
           append("    from Crypto.Cipher import AES as _A\n")
           append("    _s1, _s2, _iv = bytes.fromhex(${px}_S1), bytes.fromhex(${px}_S2), bytes.fromhex(${px}_IV)\n")
           append("    _kp = _h.pbkdf2_hmac('sha256', _pw.encode('utf-8'), _s1, ${px}_IT, dklen=32)\n")
-          append("    _ht = _m.new(_kp, b'A9XRW_HDR_V2|' + _s1 + _s2, _h.sha256).digest()[:12].hex()\n")
+          append("    _ht = _m.new(_kp, b'K_H2|' + _s1 + _s2, _h.sha256).digest()[:12].hex()\n")
           append("    if not _m.compare_digest(_ht, ${px}_HT):\n")
           append("        raise ValueError(1)\n")
-          append("    _ak = _m.new(_kp, b'A9XRW_AES_V2|' + _s2, _h.sha256).digest()\n")
-          append("    _wk = _m.new(_kp, b'A9XRW_WH_V2|' + _iv + _s1, _h.sha256).digest()\n")
+          append("    _ak = _m.new(_kp, b'K_A2|' + _s2, _h.sha256).digest()\n")
+          append("    _wk = _m.new(_kp, b'K_W2|' + _iv + _s1, _h.sha256).digest()\n")
           append("    _wh = _b.b64decode(${px}_BIN)\n")
           append("    _ws = ${px}_ks(_wk, len(_wh))\n")
           append("    _g = bytearray(len(_wh))\n")
@@ -1084,35 +1085,23 @@ object PyLockCipher {
           append("        _x = ((_rt >> 3) | ((_rt << 5) & 0xFF)) & 0xFF\n")
           append("        _g[_i] = _x ^ _ws[_i]\n")
           append("    _cp = _A.new(_ak, _A.MODE_GCM, nonce=_iv)\n")
-          append("    _cp.update(_s1 + _s2 + b'A9XRW_V2')\n")
+          append("    _cp.update(_s1 + _s2 + b'K_ENV2')\n")
           append("    _env = _z.decompress(_cp.decrypt_and_verify(bytes(_g[:-16]), bytes(_g[-16:])))\n")
           append("    _sg, _cr, _ex, _dy, _nl = _st.unpack('>HqqIH', _env[:24])\n")
           append("    if _sg != 0xA97E or (_ex > 0 and _now >= _ex):\n")
-          append("        ${px}_wipe(); _sy.stdout.write('Session Failed\\n'); _sy.exit(1)\n")
+          append("        raise ValueError(1)\n")
           append("    return _env[24 + _nl:].decode('utf-8')\n\n")
           append("def ${px}_boot():\n")
-          append("    ${px}_trap()\n")
-          append("    _now = int(_t.time() * 1000)\n")
-          append("    _fd_val = _o.environ.pop('ARIYAN_AUTH_FD', None)\n")
-          append("    if not _fd_val:\n")
-          append("        ${px}_wipe(); _sy.exit(1)\n")
           append("    try:\n")
-          append("        with _o.fdopen(int(_fd_val), 'r', encoding='utf-8') as _pf:\n")
-          append("            _pl = _j.loads(_pf.read())\n")
-          append("        _now = max(_now, int(_pl.get('ts') or 0))\n")
-          append("        if ${px}_EXP > 0 and _now >= ${px}_EXP:\n")
-          append("            ${px}_wipe(); _sy.stdout.write('Session Failed\\n'); _sy.exit(1)\n")
-          append("        _raw_ps = _pl.get('ps') if isinstance(_pl.get('ps'), list) else [_pl.get('p')]\n")
-          append("        _cands = [str(_x) for _x in _raw_ps if _x]\n")
-          append("        del _pl\n")
-          append("        _src = None\n")
-          append("        for _pw in _cands:\n")
-          append("            try:\n")
-          append("                _src = ${px}_open(_pw, _now)\n")
-          append("                break\n")
-          append("            except Exception:\n")
-          append("                continue\n")
-          append("        if _src is None:\n")
+          append("        _rd, _, _ = _sl.select([_sy.stdin], [], [], 3.0)\n")
+          append("        if not _rd:\n")
+          append("            ${px}_wipe(); _sy.exit(1)\n")
+          append("        _pw = _sy.stdin.readline().rstrip('\\r\\n')\n")
+          append("        if not _pw:\n")
+          append("            ${px}_wipe(); _sy.exit(1)\n")
+          append("        _src = ${px}_open(_pw, int(_t.time() * 1000))\n")
+          append("        del _pw\n")
+          append("        if not _src:\n")
           append("            ${px}_wipe(); _sy.exit(1)\n")
           append("        _cd = compile(_src, __file__, 'exec'); del _src\n")
           append("        exec(_cd, {'__name__': '__main__', '__file__': __file__})\n")
@@ -1140,18 +1129,13 @@ object PyLockCipher {
     passwordOverride: String = "",
     nowEpochMs: Long = System.currentTimeMillis(),
   ): A9xUnlockResult {
+    if (!isRailwayA9xScript(scriptText)) return A9xUnlockResult.Invalid
     val m = A9XRW_DATA_REGEX.find(scriptText) ?: return A9xUnlockResult.Invalid
-    val s1Hex = m.groupValues[1]
-    val s2Hex = m.groupValues[2]
-    val ivHex = m.groupValues[3]
-    val declaredExp = m.groupValues[4].toLongOrNull() ?: 0L
-    val declaredDays = m.groupValues[5].toIntOrNull() ?: 0
-    val b64 = m.groupValues[6]
-    val iterMatch = Regex("""_[0-9a-f]{4}_IT\s*=\s*(\d+)""").find(scriptText)
-    val iterations = (iterMatch?.groupValues?.get(1)?.toIntOrNull() ?: PBKDF2_ITERATIONS).coerceIn(1_000, 1_000_000)
-    if (declaredExp > 0L && nowEpochMs >= declaredExp) {
-      return A9xUnlockResult.Expired(expiresAtMs = declaredExp, validityDays = declaredDays)
-    }
+    val s1Hex = m.groupValues[2]
+    val s2Hex = m.groupValues[3]
+    val ivHex = m.groupValues[4]
+    val iterations = (m.groupValues[6].toIntOrNull() ?: PBKDF2_ITERATIONS).coerceIn(1_000, 1_000_000)
+    val b64 = m.groupValues[7]
 
     fun hexToBytes(hex: String): ByteArray =
       ByteArray(hex.length / 2) { i -> hex.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
@@ -1168,11 +1152,11 @@ object PyLockCipher {
     fun attemptUnlock(pwd: String): A9xUnlockResult {
       if (pwd.length < 4) return A9xUnlockResult.Invalid
       val kPwd = deriveKey(pwd, salt1, iterations)
-      val aesKey = hmacSha256(kPwd, "A9XRW_AES_V2|".toByteArray(Charsets.US_ASCII), salt2)
+      val aesKey = hmacSha256(kPwd, "K_A2|".toByteArray(Charsets.US_ASCII), salt2)
       val whNonce = ByteArray(iv.size + salt1.size)
       System.arraycopy(iv, 0, whNonce, 0, iv.size)
       System.arraycopy(salt1, 0, whNonce, iv.size, salt1.size)
-      val whKey = hmacSha256(kPwd, "A9XRW_WH_V2|".toByteArray(Charsets.US_ASCII), whNonce)
+      val whKey = hmacSha256(kPwd, "K_W2|".toByteArray(Charsets.US_ASCII), whNonce)
       val wStream = keystream(whKey, whitened.size)
       return try {
         val gcmOut = ByteArray(whitened.size)
@@ -1183,7 +1167,7 @@ object PyLockCipher {
           val x = ((rt ushr 3) or (rt shl 5)) and 0xFF
           gcmOut[i] = (x xor (wStream[i].toInt() and 0xFF)).toByte()
         }
-        val aadSuffix = "A9XRW_V2".toByteArray(Charsets.US_ASCII)
+        val aadSuffix = "K_ENV2".toByteArray(Charsets.US_ASCII)
         val aad = ByteArray(salt1.size + salt2.size + aadSuffix.size)
         System.arraycopy(salt1, 0, aad, 0, salt1.size)
         System.arraycopy(salt2, 0, aad, salt1.size, salt2.size)

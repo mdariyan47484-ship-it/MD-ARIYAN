@@ -797,6 +797,33 @@ class VipAndPresenceRepository(
     return updated
   }
 
+  fun applySyncedAppBundle(
+    cfg: GlobalAppConfigRecord?,
+    post: VipFreePostRecord?,
+  ): Pair<GlobalAppConfigRecord?, VipFreePostRecord?> {
+    var savedCfg: GlobalAppConfigRecord? = null
+    if (cfg != null) {
+      val cur = vaultStore.loadCachedGlobalConfig()
+      val merged = cfg.copy(
+        vercelApiUrl = cfg.vercelApiUrl.ifBlank { cur.vercelApiUrl },
+        vercelCertPins = cfg.vercelCertPins.ifBlank { cur.vercelCertPins },
+        vercelHmacKey = cfg.vercelHmacKey.ifBlank { cur.vercelHmacKey },
+        vercelRequestPass = cfg.vercelRequestPass.ifBlank { cur.vercelRequestPass },
+        railwayRunnerUrl = cfg.railwayRunnerUrl.ifBlank { cur.railwayRunnerUrl },
+        railwayRunnerImage = cfg.railwayRunnerImage.ifBlank { cur.railwayRunnerImage },
+        railwayRunnerRepo = cfg.railwayRunnerRepo.ifBlank { cur.railwayRunnerRepo },
+      )
+      vaultStore.saveGlobalConfig(merged)
+      savedCfg = merged
+    }
+    var savedPost: VipFreePostRecord? = null
+    if (post != null) {
+      vaultStore.saveVipFreePost(post)
+      savedPost = post
+    }
+    return savedCfg to savedPost
+  }
+
   fun loadCurrentLocalVipAccess(
     deviceId: String,
     deviceName: String,
@@ -1657,13 +1684,109 @@ class VipAndPresenceRepository(
           lastVercelCheckInMs = nowElapsed
           lastVercelCheckInVip = vipActive
           applySyncedRemoteNotif(checkRes.notif)
-          vaultStore.markUserCheckedIn(vipActive, cleanVersion)
+          applySyncedAppBundle(checkRes.appSyncConfig, checkRes.appSyncPost)
+          vaultStore.markUserCheckedIn(vipActive && checkRes.vipValid, cleanVersion)
         }
       }
     } catch (e: CancellationException) {
       throw e
     } catch (_: Exception) {
     }
+  }
+
+  suspend fun syncNormalUserViaVercel(
+    isVip: Boolean,
+    activeKey: String,
+    deviceId: String,
+    deviceName: String,
+  ): VercelNormalSyncOutcome {
+    if (!HEX64_REGEX.matches(deviceId)) {
+      return VercelNormalSyncOutcome(ok = false, errorMessage = "Invalid device shield ID.")
+    }
+    val cachedCfg = loadCachedGlobalConfig()
+    if (!IntegrityGuard.verifyPinnedSignature(appContext, cachedCfg.pinnedCertHashes)) {
+      IntegrityGuard.triggerPermanentCrackBlock(appContext, "Unauthorized APK signature detected.")
+      return VercelNormalSyncOutcome(
+        ok = true,
+        blocked = true,
+        blockReason = "Unauthorized APK signature detected.",
+        vipValid = false,
+        vipCode = "SIGNATURE_MISMATCH",
+        vipError = "Unauthorized APK signature detected.",
+      )
+    }
+
+    val effUrl = resolveEffectiveVercelEndpoint(cachedCfg)
+    val effPins = resolveEffectiveVercelPins(cachedCfg, effUrl)
+    val builtinCreds = resolveBuiltinGatewayCredentials()
+    val effHmac = cachedCfg.vercelHmacKey.ifBlank { builtinCreds?.hmacSecret.orEmpty() }
+    val effReqPass = cachedCfg.vercelRequestPass.ifBlank { builtinCreds?.requestPass.orEmpty() }
+    if (effUrl.isBlank() || effHmac.isBlank() || effReqPass.isBlank()) {
+      return VercelNormalSyncOutcome(ok = false, errorMessage = "Gateway endpoint unavailable.")
+    }
+
+    val cleanVer = BuildConfig.VERSION_NAME.ifBlank { "5.0" }.take(24)
+    val cleanName = deviceName.trim().ifBlank { "Android Device" }.take(120)
+    val certSha = IntegrityGuard.getSigningCertSha256(appContext)
+    val checkRes = VercelApiClient.reportMemberCheckIn(
+      rawUrl = effUrl,
+      certPinsCsv = effPins,
+      hmacSecret = effHmac,
+      requestPass = effReqPass,
+      deviceId = deviceId,
+      deviceName = cleanName,
+      appVersion = cleanVer,
+      vipActive = isVip,
+      vipKeyId = if (isVip) activeKey else "",
+      apkCertSha256 = certSha,
+    )
+    if (checkRes.capturedPinsCsv.isNotBlank()) {
+      vaultStore.saveArmedVercelEndpoint(effUrl, checkRes.capturedPinsCsv)
+    }
+    val isAdminNow = checkIsAdmin()
+    if (checkRes.blocked && !isAdminNow) {
+      val reason = checkRes.message.ifBlank { "This device is blocked by Admin." }
+      vaultStore.saveBlockedStatus(true, reason)
+      return VercelNormalSyncOutcome(
+        ok = true,
+        blocked = true,
+        blockReason = reason,
+        vipValid = false,
+        vipCode = "DEVICE_BLOCKED",
+        vipError = reason,
+      )
+    }
+    if (!checkRes.ok) {
+      return VercelNormalSyncOutcome(
+        ok = false,
+        errorMessage = checkRes.message.ifBlank { "Gateway check-in failed (${checkRes.errorCode})." },
+      )
+    }
+
+    vaultStore.saveBlockedStatus(false, "")
+    if (!isAdminNow && IntegrityGuard.isServerSyncedLockOnly(appContext)) {
+      IntegrityGuard.clearServerSyncedLockOnUnblock(appContext)
+    }
+    applySyncedRemoteNotif(checkRes.notif)
+    val (syncedCfg, syncedPost) = applySyncedAppBundle(checkRes.appSyncConfig, checkRes.appSyncPost)
+    val effectiveVipValid = if (isVip) checkRes.vipValid else true
+    if (isVip && !effectiveVipValid && !isAdminNow) {
+      clearLocalVipGrant()
+    }
+    lastVercelCheckInMs = SystemClock.elapsedRealtime()
+    lastVercelCheckInVip = isVip && effectiveVipValid
+    vaultStore.markUserCheckedIn(isVip && effectiveVipValid, cleanVer)
+    return VercelNormalSyncOutcome(
+      ok = true,
+      blocked = false,
+      vipValid = effectiveVipValid,
+      vipCode = checkRes.vipCode,
+      vipError = checkRes.vipError,
+      config = syncedCfg ?: vaultStore.loadCachedGlobalConfig(),
+      post = syncedPost ?: vaultStore.loadCachedVipFreePost(),
+      notif = checkRes.notif,
+      errorMessage = checkRes.message,
+    )
   }
 
   suspend fun fetchAdminUsersDirectoryOnce(
@@ -3151,11 +3274,15 @@ class VipAndPresenceRepository(
         timestampMs = tsHint,
         nonceHex = nonceHint,
       )
-      val sealedVaultBlob = try {
-        val snap = db.collection(COL_VERCEL_VAULT).document("secrets").get(Source.SERVER).await()
-        snap.getString("sealedVaultBlob").orEmpty()
-      } catch (_: Exception) {
+      val sealedVaultBlob = if (!checkIsAdmin() && hasEmbeddedVercelGateway()) {
         ""
+      } else {
+        try {
+          val snap = db.collection(COL_VERCEL_VAULT).document("secrets").get(Source.SERVER).await()
+          snap.getString("sealedVaultBlob").orEmpty()
+        } catch (_: Exception) {
+          ""
+        }
       }
 
       val unlock = VercelApiClient.requestRuntimeUnlock(
@@ -3386,6 +3513,9 @@ class VipAndPresenceRepository(
 
     if (gateRes.syncedToFirestore || embeddedGateway) {
       vaultStore.saveBlockedStatus(false, "")
+      if (!isAdminNow && IntegrityGuard.isServerSyncedLockOnly(appContext)) {
+        IntegrityGuard.clearServerSyncedLockOnUnblock(appContext)
+      }
       vaultStore.markUserCheckedIn(isVip, appVer)
     } else {
       try {
@@ -3427,6 +3557,7 @@ class VipAndPresenceRepository(
     }
 
     applySyncedRemoteNotif(gateRes.notif)
+    applySyncedAppBundle(gateRes.appSyncConfig, gateRes.appSyncPost)
     lastVercelCheckInMs = SystemClock.elapsedRealtime()
     lastVercelCheckInVip = isVip
     if (!gateRes.syncedToFirestore && !embeddedGateway) {

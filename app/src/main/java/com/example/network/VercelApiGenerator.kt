@@ -108,7 +108,7 @@ object VercelApiGenerator {
       |const crypto = require('node:crypto');
       |
       |const MIN_VERSION_CODE = 5;
-      |const GATEWAY_REV = 2;
+      |const GATEWAY_REV = 3;
       |const MAX_CLOCK_SKEW_MS = 90_000;
       |const DEFAULT_PROJECT_ID = "$safeProjectId";
       |const DEFAULT_DB_ID = "$safeDbId";
@@ -170,6 +170,7 @@ object VercelApiGenerator {
       |const adminFailTracker = new Map();
       |let cachedSaToken = { token: '', expiresAt: 0 };
       |let remoteConfigCache = { loadedAt: 0, doc: null };
+      |let remotePostCache = { loadedAt: 0, doc: null };
       |let remoteConfigOverride = null;
       |
       |function getCallerRateKey(req) {
@@ -466,6 +467,122 @@ object VercelApiGenerator {
       |    }
       |  }
       |  return sanitizeNotifRecord(remoteConfigCache.doc);
+      |}
+      |
+      |async function validateVipAccessForDevice(deviceId, vipKeyId) {
+      |  if (!vipKeyId) {
+      |    return { valid: false, blocked: false, code: 'VIP_REQUIRED', error: 'VIP Key ID required' };
+      |  }
+      |  const vipDoc = await fetchFirestoreDoc('v5_vip_keys', vipKeyId).catch(() => null);
+      |  if (!vipDoc || vipDoc.deleted === true || vipDoc.active !== true) {
+      |    return { valid: false, blocked: false, code: 'VIP_REVOKED', error: 'VIP license inactive or deleted' };
+      |  }
+      |  const redemptionDoc = await fetchFirestoreDoc('v5_vip_keys', vipKeyId, 'redemptions', deviceId).catch(() => null);
+      |  const legacySingleMatch = Number(vipDoc.maxUsers || 1) <= 1 && String(vipDoc.usedByDeviceId || '') === deviceId;
+      |  if (!redemptionDoc && !legacySingleMatch) {
+      |    return { valid: false, blocked: false, code: 'VIP_NOT_BOUND', error: 'VIP key not redeemed for this device' };
+      |  }
+      |  const rawDays = Number(vipDoc.durationDays || 0);
+      |  const rawHours = Number(vipDoc.durationHours || 0);
+      |  if (rawHours > 720 || rawDays > 30) {
+      |    return {
+      |      valid: false,
+      |      blocked: true,
+      |      code: 'VIP_LIMIT_EXCEEDED',
+      |      error: 'VIP license exceeds 30-day (720h) limit; device blocked.',
+      |    };
+      |  }
+      |  const durationHours = rawHours > 0
+      |    ? Math.min(Math.max(rawHours, 1), 720)
+      |    : Math.min(Math.max(rawDays || 1, 1), 30) * 24;
+      |  const createdMs = Number(vipDoc.createdAt || 0);
+      |  const redeemedMs = Number((redemptionDoc && redemptionDoc.redeemedAt) || vipDoc.redeemedAt || 0);
+      |  const expiryBaseMs = createdMs > 0 ? createdMs : redeemedMs;
+      |  if (expiryBaseMs > 0 && expiryBaseMs + durationHours * 3600_000 <= Date.now()) {
+      |    return { valid: false, blocked: false, code: 'VIP_EXPIRED', error: 'VIP license expired' };
+      |  }
+      |  return { valid: true, blocked: false, code: 'OK', error: '' };
+      |}
+      |
+      |async function resolveAppSyncBundle(hmacSecret, nonce, serverTs) {
+      |  const now = Date.now();
+      |  if (!remoteConfigCache.doc || (now - remoteConfigCache.loadedAt) > 15000) {
+      |    const doc = await fetchFirestoreDoc('v5_app_config', 'global').catch(() => null);
+      |    if (doc) remoteConfigCache = { loadedAt: now, doc };
+      |  }
+      |  if (!remotePostCache.doc || (now - remotePostCache.loadedAt) > 15000) {
+      |    const pdoc = await fetchFirestoreDoc('v5_app_posts', 'vip_free').catch(() => null);
+      |    if (pdoc) remotePostCache = { loadedAt: now, doc: pdoc };
+      |  }
+      |  const d = remoteConfigCache.doc || {};
+      |  const ov = (remoteConfigOverride && (now - Number(remoteConfigOverride.updatedAtMs || 0)) < 1800000)
+      |    ? remoteConfigOverride
+      |    : null;
+      |  const pickBool = (k, defVal) => (ov && ov[k] !== undefined) ? Boolean(ov[k]) : (d[k] !== undefined ? Boolean(d[k]) : defVal);
+      |  const pickStr = (k, defVal) => String((ov && ov[k] !== undefined) ? ov[k] : (d[k] !== undefined ? d[k] : defVal));
+      |  const pickNum = (k, defVal) => {
+      |    const n = Number((ov && ov[k] !== undefined) ? ov[k] : d[k]);
+      |    return Number.isFinite(n) && n !== 0 ? n : defVal;
+      |  };
+      |  const cfgObj = {
+      |    maintenanceMode: pickBool('maintenanceMode', false),
+      |    maintenanceMessage: pickStr('maintenanceMessage', ''),
+      |    vipOnlyLaunch: pickBool('vipOnlyLaunch', false),
+      |    terminalInputLocked: pickBool('terminalInputLocked', false),
+      |    blockNewRedemptions: pickBool('blockNewRedemptions', false),
+      |    allowDismissUpdate: pickBool('allowDismissUpdate', true),
+      |    forceUpdateTitle: pickStr('forceUpdateTitle', ''),
+      |    announcement: pickStr('announcement', ''),
+      |    bannerAccent: pickStr('bannerAccent', 'GOLD'),
+      |    notifEnabled: pickBool('notifEnabled', false),
+      |    notifTitle: pickStr('notifTitle', ''),
+      |    notifMessage: pickStr('notifMessage', ''),
+      |    notifAccent: pickStr('notifAccent', 'CYAN'),
+      |    forceUpdateUrl: pickStr('forceUpdateUrl', ''),
+      |    supportUrl: pickStr('supportUrl', ''),
+      |    channelUrl: pickStr('channelUrl', ''),
+      |    appTitleOverride: pickStr('appTitleOverride', ''),
+      |    appSubtitleOverride: pickStr('appSubtitleOverride', ''),
+      |    terminalFontSizeSp: Math.min(Math.max(pickNum('terminalFontSizeSp', 9), 8), 16),
+      |    maxTerminalLines: Math.min(Math.max(pickNum('maxTerminalLines', 120), 60), 2000),
+      |    autoClearTopLogs: pickBool('autoClearTopLogs', true),
+      |    terminalLineSpacing: pickStr('terminalLineSpacing', 'NORMAL'),
+      |    showLineNumbers: pickBool('showLineNumbers', false),
+      |    terminalWordWrap: pickBool('terminalWordWrap', false),
+      |    showCopyLogBtn: pickBool('showCopyLogBtn', true),
+      |    confirmDeleteAccount: pickBool('confirmDeleteAccount', true),
+      |    lightingMode: pickStr('lightingMode', 'STANDARD'),
+      |    vipWingsEnabled: pickBool('vipWingsEnabled', true),
+      |    vipWelcomeNote: pickStr('vipWelcomeNote', ''),
+      |    macro1Label: pickStr('macro1Label', 'Input 1'),
+      |    macro1Command: pickStr('macro1Command', '1'),
+      |    macro2Label: pickStr('macro2Label', 'Input 2'),
+      |    macro2Command: pickStr('macro2Command', '2'),
+      |    showLiveCounter: pickBool('showLiveCounter', false),
+      |    allowFloatingWindow: pickBool('allowFloatingWindow', true),
+      |    showQuickMacros: pickBool('showQuickMacros', true),
+      |    showDeleteAccountBtn: pickBool('showDeleteAccountBtn', true),
+      |    autoScrollTerminal: pickBool('autoScrollTerminal', true),
+      |    autoClearOnRestart: pickBool('autoClearOnRestart', false),
+      |    compactHeaderMode: pickBool('compactHeaderMode', false),
+      |    freeVaultVersion: Number(d.freeVaultVersion || 0) || 0,
+      |    vipVaultVersion: Number(d.vipVaultVersion || 0) || 0,
+      |    pinnedCertHashes: pickStr('pinnedCertHashes', ''),
+      |    minAppVersionCode: Math.max(Number(d.minAppVersionCode || 5) || 5, 5),
+      |  };
+      |  const p = remotePostCache.doc || {};
+      |  const postObj = {
+      |    enabled: Boolean(p.enabled),
+      |    title: String(p.title || 'vip key free'),
+      |    content: String(p.content || ''),
+      |    linkUrl: String(p.linkUrl || ''),
+      |  };
+      |  const appSyncJson = JSON.stringify({ config: cfgObj, post: postObj });
+      |  const appSyncSig = hmacSha256Hex(
+      |    hmacSecret,
+      |    'V5_SYNC|' + GATEWAY_REV + '|' + serverTs + '|' + nonce + '|' + sha256Hex(appSyncJson),
+      |  );
+      |  return { appSyncJson, appSyncSig };
       |}
       |
       |function signNotifBundle(hmacSecret, nonce, notif) {
@@ -1243,13 +1360,34 @@ object VercelApiGenerator {
       |      }
       |    } catch {}
       |
+      |    let vipValid = true;
+      |    let vipCode = 'OK';
+      |    let vipError = '';
+      |    if (vipActive) {
+      |      const vipCheck = await validateVipAccessForDevice(deviceId, vipKeyId).catch(() => null);
+      |      if (vipCheck && !vipCheck.valid) {
+      |        if (vipCheck.blocked) {
+      |          return res.status(403).json({
+      |            ok: false,
+      |            blocked: true,
+      |            code: vipCheck.code,
+      |            error: vipCheck.error,
+      |          });
+      |        }
+      |        vipValid = false;
+      |        vipCode = vipCheck.code;
+      |        vipError = vipCheck.error;
+      |      }
+      |    }
+      |    const effectiveVip = Boolean(vipActive && vipValid);
+      |
       |    const prevUser = deviceRegistry.get(deviceId);
       |    deviceRegistry.set(deviceId, {
       |      deviceId,
       |      deviceName,
       |      appVersion,
-      |      vipActive,
-      |      vipKeyId,
+      |      vipActive: effectiveVip,
+      |      vipKeyId: effectiveVip ? vipKeyId : '',
       |      firstSeen: prevUser ? prevUser.firstSeen : Date.now(),
       |      lastSeen: Date.now(),
       |      lastAction: 'CHECKIN',
@@ -1260,7 +1398,7 @@ object VercelApiGenerator {
       |      deviceId,
       |      deviceName,
       |      appVersion,
-      |      vipActive,
+      |      vipActive: effectiveVip,
       |      lastSeenAt: nowDate,
       |    };
       |    const userFields = ['deviceId', 'deviceName', 'appVersion', 'vipActive', 'lastSeenAt'];
@@ -1269,24 +1407,28 @@ object VercelApiGenerator {
       |      userFields.push('firstSeenAt');
       |    }
       |    const syncedToFirestore = await patchFirestoreDoc(['v5_app_users', deviceId], userPayload, userFields).then(() => true).catch(() => false);
+      |    const serverTs = Date.now();
       |    const activeNotif = await resolveActiveRemoteNotif().catch(() => null);
       |    const notifBundle = signNotifBundle(hmacSecret, nonce, activeNotif);
-      |    const serverTs = Date.now();
+      |    const syncBundle = await resolveAppSyncBundle(hmacSecret, nonce, serverTs).catch(() => ({}));
       |    const blocked = false;
       |    const respSig = hmacSha256Hex(
       |      hmacSecret,
-      |      'V5_CHECKIN_RESP|' + GATEWAY_REV + '|' + serverTs + '|' + nonce + '|' + deviceId + '|' + blocked,
+      |      'V5_CHECKIN_RESP|' + GATEWAY_REV + '|' + serverTs + '|' + nonce + '|' + deviceId + '|' + blocked + '|' + vipValid + '|' + vipCode,
       |    );
       |    return res.status(200).json(Object.assign({
       |      ok: true,
       |      blocked,
+      |      vipValid,
+      |      vipCode,
+      |      vipError,
       |      syncedToFirestore,
       |      gatewayRev: GATEWAY_REV,
       |      nonce,
       |      serverTs,
       |      activeUsersCount: deviceRegistry.size,
       |      sig: respSig,
-      |    }, notifBundle));
+      |    }, notifBundle, syncBundle));
       |  }
       |
       |  if (op === 'verify-run') {
@@ -1378,9 +1520,10 @@ object VercelApiGenerator {
       |      userFields.push('firstSeenAt');
       |    }
       |    const syncedToFirestore = await patchFirestoreDoc(['v5_app_users', deviceId], userPayload, userFields).then(() => true).catch(() => false);
+      |    const serverTs = Date.now();
       |    const activeNotif = await resolveActiveRemoteNotif().catch(() => null);
       |    const notifBundle = signNotifBundle(hmacSecret, nonce, activeNotif);
-      |    const serverTs = Date.now();
+      |    const syncBundle = await resolveAppSyncBundle(hmacSecret, nonce, serverTs).catch(() => ({}));
       |    const allowed = true;
       |    const blocked = false;
       |    const respSig = hmacSha256Hex(
@@ -1399,7 +1542,7 @@ object VercelApiGenerator {
       |      blockedCount: blockedRegistry.size,
       |      crackAttemptsCount: crackRegistry.length,
       |      sig: respSig,
-      |    }, notifBundle));
+      |    }, notifBundle, syncBundle));
       |  }
       |
       |  return res.status(400).json({ ok: false, error: 'Unknown operation' });

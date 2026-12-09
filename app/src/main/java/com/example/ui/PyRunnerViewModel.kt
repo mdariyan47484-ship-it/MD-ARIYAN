@@ -69,8 +69,6 @@ import kotlinx.coroutines.withContext
 
 enum class PyLockPasswordMode {
   RAILWAY_A9X_SHIELD,
-  FREE_VAULT,
-  VIP_VAULT,
   APP_EXCLUSIVE,
   CUSTOM,
 }
@@ -685,8 +683,13 @@ class PyRunnerViewModel(
 
       delay(350L)
 
-      val latestCfg = runCatching { repo.fetchGlobalConfigOnce(force = false) }
-        .getOrDefault(globalConfigFlow.value)
+      val embeddedGateway = repo.hasEmbeddedVercelGateway()
+      val latestCfg = if (!vipStateFlow.value.isAdmin && embeddedGateway) {
+        globalConfigFlow.value
+      } else {
+        runCatching { repo.fetchGlobalConfigOnce(force = false) }
+          .getOrDefault(globalConfigFlow.value)
+      }
       globalConfigFlow.value = latestCfg
 
       val acct = RailwayApiClient.verifyTokenAndResolveRunner(
@@ -879,16 +882,6 @@ class PyRunnerViewModel(
     }
   }
 
-  fun adminSaveRailwayConfig(runnerUrl: String, runnerImage: String, runnerRepo: String) {
-    if (!vipStateFlow.value.isAdmin) return
-    val nextCfg = globalConfigFlow.value.copy(
-      railwayRunnerUrl = runnerUrl.trim(),
-      railwayRunnerImage = runnerImage.trim(),
-      railwayRunnerRepo = runnerRepo.trim(),
-    )
-    adminUpdateGlobalConfig(nextCfg)
-  }
-
   private fun applyTerminalBufferConfig(cfg: GlobalAppConfigRecord) {
     PythonRuntimeManager.setTerminalMaxLines(cfg.maxTerminalLines)
     PythonRuntimeManager.setTerminalAutoClear(cfg.autoClearTopLogs)
@@ -932,6 +925,42 @@ class PyRunnerViewModel(
     }
   }
 
+  private suspend fun syncNormalUserFromVercelAndApply(): Boolean {
+    val wasVip = vipStateFlow.value.vipActive
+    val syncRes = repo.syncNormalUserViaVercel(
+      isVip = wasVip,
+      activeKey = vipStateFlow.value.activeKey,
+      deviceId = deviceShieldId,
+      deviceName = deviceName,
+    )
+    if (!syncRes.ok) {
+      vipErrorFlow.value = syncRes.errorMessage.ifBlank { "Failed to sync status." }
+      return false
+    }
+    syncRes.config?.let {
+      globalConfigFlow.value = it
+      applyTerminalBufferConfig(it)
+    }
+    syncRes.post?.let { vipFreePostFlow.value = it }
+    if (syncRes.blocked) {
+      revokeLocalVipState()
+      vipStateFlow.update { it.copy(isBlocked = true, blockReason = syncRes.blockReason) }
+      if (isRunnerSessionCurrentlyActive()) {
+        PythonRuntimeManager.stopSessionDueToWatchdog(app, syncRes.blockReason)
+      }
+      return true
+    }
+    vipStateFlow.update { it.copy(isBlocked = false, blockReason = "") }
+    if (wasVip && !syncRes.vipValid) {
+      revokeLocalVipState()
+      vipErrorFlow.value = syncRes.vipError.ifBlank { "VIP license expired or revoked." }
+    } else if (syncRes.vipValid) {
+      repo.markWatchdogPassed(wasVip)
+      isGatewayConnectedFlow.value = true
+    }
+    return true
+  }
+
   private fun refreshInitialStartupState() {
     viewModelScope.launch {
       val isGoogleAdmin = repo.checkIsGoogleAdmin()
@@ -954,7 +983,7 @@ class PyRunnerViewModel(
       if (!isAdmin && embeddedGateway) {
         applyTerminalBufferConfig(globalConfigFlow.value)
         if (IntegrityGuard.isServerSyncedLockOnly(app)) {
-          syncBlockedDeviceState(isAdmin = false, force = true)
+          syncNormalUserFromVercelAndApply()
         }
         lastForegroundSyncMs = System.currentTimeMillis()
         launchGatewayVerification(stopSessionOnFailure = isRunnerSessionCurrentlyActive())
@@ -1001,8 +1030,10 @@ class PyRunnerViewModel(
 
     viewModelScope.launch {
       repo.flushPendingTamperReports(deviceShieldId, deviceName)
-      if (IntegrityGuard.isServerSyncedLockOnly(app) || !embeddedGateway) {
-        syncBlockedDeviceState(isAdmin = isAdmin, force = IntegrityGuard.isServerSyncedLockOnly(app))
+      if (isAdmin || !embeddedGateway) {
+        if (IntegrityGuard.isServerSyncedLockOnly(app) || !embeddedGateway) {
+          syncBlockedDeviceState(isAdmin = isAdmin, force = IntegrityGuard.isServerSyncedLockOnly(app))
+        }
       }
     }
 
@@ -1094,8 +1125,14 @@ class PyRunnerViewModel(
           }
         }
         val latestVip = vipStateFlow.value
-        if (!latestVip.isAdmin && isGatewayConnectedFlow.value && !repo.isWatchdogCooldownActive(latestVip.vipActive) && gatewayVerifyJob?.isActive != true) {
+        if (
+          !latestVip.isAdmin &&
+          isGatewayConnectedFlow.value &&
+          !repo.isWatchdogCooldownActive(latestVip.vipActive) &&
+          gatewayVerifyJob?.isActive != true
+        ) {
           isGatewayConnectedFlow.value = false
+          launchGatewayVerification(stopSessionOnFailure = isRunnerSessionCurrentlyActive())
         }
         delay(1_000L)
       }
@@ -1104,6 +1141,14 @@ class PyRunnerViewModel(
 
   fun onVipDialogOpened() {
     viewModelScope.launch {
+      if (!vipStateFlow.value.isAdmin && repo.hasEmbeddedVercelGateway()) {
+        vipFreePostFlow.value = repo.loadCachedVipFreePost()
+        val cachedCfg = repo.loadCachedGlobalConfig()
+        globalConfigFlow.value = cachedCfg
+        applyTerminalBufferConfig(cachedCfg)
+        syncNormalUserFromVercelAndApply()
+        return@launch
+      }
       val post = repo.fetchVipFreePostOnce(force = false)
       vipFreePostFlow.value = post
       val cfg = repo.fetchGlobalConfigOnce(force = false)
@@ -1119,6 +1164,11 @@ class PyRunnerViewModel(
     vipErrorFlow.value = null
     viewModelScope.launch {
       try {
+        if (!vipStateFlow.value.isAdmin && repo.hasEmbeddedVercelGateway()) {
+          syncNormalUserFromVercelAndApply()
+          return@launch
+        }
+
         val cfg = repo.fetchGlobalConfigOnce(force = true)
         globalConfigFlow.value = cfg
         applyTerminalBufferConfig(cfg)
@@ -1598,52 +1648,6 @@ class PyRunnerViewModel(
     adminPasswordChangeSuccessFlow.value = null
   }
 
-  fun saveAdminVaultPasswords(
-    freePassword: String,
-    vipPassword: String,
-    vercelAdminSecret: String = "",
-  ) {
-    if (!IntegrityGuard.verifyOrExit(app)) return
-    if (!vipStateFlow.value.isAdmin) return
-    vaultSecretsErrorFlow.value = null
-    vaultSecretsSuccessFlow.value = null
-    val cleanFree = freePassword.trim()
-    val cleanVip = vipPassword.trim()
-    if (cleanFree.isEmpty() || cleanVip.isEmpty()) {
-      vaultSecretsErrorFlow.value = "Both File 1 (Free) and File 2 (VIP) archive passwords are required."
-      return
-    }
-    if (isVaultSecretsSavingFlow.value) return
-    isVaultSecretsSavingFlow.value = true
-
-    viewModelScope.launch {
-      val result = repo.saveAdminRuntimeVaultPasswords(
-        freePassword = cleanFree,
-        vipPassword = cleanVip,
-        currentConfig = globalConfigFlow.value,
-        vercelAdminSecret = vercelAdminSecret.ifBlank { vercelAdminSecretsFlow.value.adminSecret },
-      )
-      isVaultSecretsSavingFlow.value = false
-      result.onSuccess { status ->
-        vaultSecretsStatusFlow.value = status
-        globalConfigFlow.value = repo.loadCachedGlobalConfig()
-        val vercelTag = if (status.sealedByVercel) " + Vercel Master Sealed" else ""
-        vaultSecretsSuccessFlow.value =
-          "Vault passwords synced (Free v${status.freeVaultVersion} · VIP v${status.vipVaultVersion}$vercelTag)."
-        adminNoticeFlow.value =
-          "GitHub archive passwords rotated & synced$vercelTag."
-      }.onFailure { err ->
-        vaultSecretsErrorFlow.value =
-          err.localizedMessage ?: "Failed to save runtime archive passwords."
-      }
-    }
-  }
-
-  fun clearAdminVaultSecretMessages() {
-    vaultSecretsErrorFlow.value = null
-    vaultSecretsSuccessFlow.value = null
-  }
-
   fun clearVercelVerifyMessages() {
     vercelVerifyMessageFlow.value = null
     vercelVerifyOkFlow.value = null
@@ -2043,9 +2047,9 @@ class PyRunnerViewModel(
         sourceBytes = rawBytes.size,
         isPythonFile = true,
         isAlreadyLockedFile = true,
-        detectedLockFormat = "A9XRW2 (Railway .A9X Shield)",
+        detectedLockFormat = "APP_PY_SHIELD (.py App-Only)",
         syntaxValid = true,
-        syntaxMessage = "Railway .A9X Shield (.py) detected — tap Unlock & Verify",
+        syntaxMessage = "Protected App-Only Python script (.py) detected — tap Unlock & Verify",
       )
       return
     }
@@ -2205,20 +2209,9 @@ class PyRunnerViewModel(
     if (mode == PyLockPasswordMode.APP_EXCLUSIVE || mode == PyLockPasswordMode.RAILWAY_A9X_SHIELD) {
       return "" to null
     }
-    val password = when (mode) {
-      PyLockPasswordMode.FREE_VAULT -> vaultSecretsStatusFlow.value.freePassword.trim()
-      PyLockPasswordMode.VIP_VAULT -> vaultSecretsStatusFlow.value.vipPassword.trim()
-      PyLockPasswordMode.CUSTOM -> customPassword.trim()
-      PyLockPasswordMode.APP_EXCLUSIVE, PyLockPasswordMode.RAILWAY_A9X_SHIELD -> ""
-    }
+    val password = customPassword.trim()
     if (password.length < 4) {
-      val hint = when (mode) {
-        PyLockPasswordMode.FREE_VAULT -> "File 1 (Free) Vault password is not set (or under 4 chars). Configure it in Security tab first."
-        PyLockPasswordMode.VIP_VAULT -> "File 2 (VIP) Vault password is not set (or under 4 chars). Configure it in Security tab first."
-        PyLockPasswordMode.CUSTOM -> "Password must be at least 4 characters long."
-        PyLockPasswordMode.APP_EXCLUSIVE, PyLockPasswordMode.RAILWAY_A9X_SHIELD -> ""
-      }
-      return null to hint
+      return null to "Password must be at least 4 characters long."
     }
     return password to null
   }
@@ -2261,24 +2254,23 @@ class PyRunnerViewModel(
         } else {
           "protected_$baseName"
         }
-        val cleanCustomPwd = customPassword.trim()
         val result = withContext(Dispatchers.Default) {
           runCatching {
             val shieldCode = PyLockCipher.encryptToRailwayA9xScript(
               sourceText = current.sourceContent,
               originalFileName = baseName,
-              passwordOverride = cleanCustomPwd,
+              passwordOverride = "",
               validityDays = safeValidityDays,
             )
             val rt = PyLockCipher.tryUnlockRailwayA9xScript(
               scriptText = shieldCode,
-              passwordOverride = cleanCustomPwd,
+              passwordOverride = "",
             )
             check(
               rt is PyLockCipher.A9xUnlockResult.Success &&
                 String(rt.data.rawBytes, Charsets.UTF_8) == current.sourceContent,
             ) {
-              "Self-verification failed after Railway .A9X locking."
+              "Self-verification failed after locking."
             }
             shieldCode
           }
@@ -2294,15 +2286,15 @@ class PyRunnerViewModel(
               outputMimeType = "text/x-python",
               outputFileName = outName,
               error = null,
-              success = "Railway .A9X Shield '$outName' (${bytes.size} B · ${safeValidityDays}d · Auto-Unlock + Termux Wipe) ready!",
+              success = "Protected '$outName' (${bytes.size} B · ${safeValidityDays}d · App-Only) ready!",
             )
           }
-          adminNoticeFlow.value = "Locked $outName (Railway .A9X Shield · ${safeValidityDays}d) & verified!"
+          adminNoticeFlow.value = "Locked $outName (App-Only · ${safeValidityDays}d) & verified!"
         }.onFailure { err ->
           pyLockToolFlow.update {
             it.copy(
               isProcessing = false,
-              error = err.localizedMessage ?: "Failed to create Railway .A9X script.",
+              error = err.localizedMessage ?: "Failed to lock .py script.",
               success = null,
             )
           }
@@ -2473,7 +2465,7 @@ class PyRunnerViewModel(
       pyLockToolFlow.update { it.copy(error = "Upload an .A9X, .a9xbd, PYLOCK01, ARLOCK01, or ARAPP501 locked file first.") }
       return
     }
-    val isRailwayA9x = current.detectedLockFormat.startsWith("A9XRW2")
+    val isRailwayA9x = current.detectedLockFormat.startsWith("APP_PY_SHIELD")
     val isA9x = current.detectedLockFormat.startsWith("A9X (")
     val isA9xbd = current.detectedLockFormat.startsWith("A9XBD")
     val isAppExclusive = isRailwayA9x || isA9x || isA9xbd || current.detectedLockFormat.startsWith("ARAPP501")
@@ -2489,15 +2481,8 @@ class PyRunnerViewModel(
 
     viewModelScope.launch {
       if (isRailwayA9x) {
-        val cleanOverride = customPassword.trim().ifBlank {
-          when (mode) {
-            PyLockPasswordMode.FREE_VAULT -> vaultSecretsStatusFlow.value.freePassword.trim()
-            PyLockPasswordMode.VIP_VAULT -> vaultSecretsStatusFlow.value.vipPassword.trim()
-            else -> ""
-          }
-        }
         val res = withContext(Dispatchers.Default) {
-          PyLockCipher.tryUnlockRailwayA9xScript(current.sourceContent, cleanOverride)
+          PyLockCipher.tryUnlockRailwayA9xScript(current.sourceContent, "")
         }
         when (res) {
           is PyLockCipher.A9xUnlockResult.Success -> {
@@ -2514,7 +2499,7 @@ class PyRunnerViewModel(
                 outputMimeType = "text/x-python",
                 outputFileName = outName,
                 error = null,
-                success = "Unlocked '$outName' (${res.data.rawBytes.size} B · A9XRW2 verified · ${res.validityDays}d validity)!",
+                success = "Unlocked '$outName' (${res.data.rawBytes.size} B · verified · ${res.validityDays}d validity)!",
               )
             }
             adminNoticeFlow.value = "Unlocked $outName!"
@@ -2523,7 +2508,7 @@ class PyRunnerViewModel(
             pyLockToolFlow.update {
               it.copy(
                 isProcessing = false,
-                error = "Session Failed — this A9XRW2 file's ${res.validityDays}-day validity has expired.",
+                error = "Session Failed — this file's ${res.validityDays}-day validity has expired.",
                 success = null,
               )
             }
@@ -2532,7 +2517,7 @@ class PyRunnerViewModel(
             pyLockToolFlow.update {
               it.copy(
                 isProcessing = false,
-                error = "Unlock failed — password mismatch or tampered A9XRW2 container.",
+                error = "Unlock failed — verification mismatch or tampered container.",
                 success = null,
               )
             }
@@ -2760,7 +2745,6 @@ class PyRunnerViewModel(
     showAdminDialogFlow.value = false
     adminNoticeFlow.value = null
     clearAdminPasswordChangeMessages()
-    clearAdminVaultSecretMessages()
   }
 
   fun signOutAdmin(credentialManager: CredentialManager) {
@@ -3100,11 +3084,14 @@ class PyRunnerViewModel(
           is PostStartWatchdogResult.VerifiedOk -> {
             repo.markWatchdogPassed(isVip)
             isGatewayConnectedFlow.value = true
-            if (outcome.remoteNotif != null) {
-              val syncedCfg = repo.loadCachedGlobalConfig()
-              if (syncedCfg != globalConfigFlow.value) {
-                globalConfigFlow.value = syncedCfg
-              }
+            val syncedCfg = repo.loadCachedGlobalConfig()
+            if (syncedCfg != globalConfigFlow.value) {
+              globalConfigFlow.value = syncedCfg
+              applyTerminalBufferConfig(syncedCfg)
+            }
+            val syncedPost = repo.loadCachedVipFreePost()
+            if (syncedPost != vipFreePostFlow.value) {
+              vipFreePostFlow.value = syncedPost
             }
             return@launch
           }
@@ -3126,8 +3113,12 @@ class PyRunnerViewModel(
             isGatewayConnectedFlow.value = false
             revokeLocalVipState()
             vipErrorFlow.value = outcome.reason
-            if (stopSessionOnFailure || isRunnerSessionCurrentlyActive()) {
+            val sessionActive = isRunnerSessionCurrentlyActive()
+            if (stopSessionOnFailure || sessionActive) {
               PythonRuntimeManager.stopSessionDueToWatchdog(app, outcome.reason)
+            } else {
+              gatewayVerifyJob = null
+              launchGatewayVerification(stopSessionOnFailure = false)
             }
             return@launch
           }
@@ -3200,11 +3191,14 @@ class PyRunnerViewModel(
           is PostStartWatchdogResult.VerifiedOk -> {
             repo.markWatchdogPassed(isVip)
             isGatewayConnectedFlow.value = true
-            if (outcome.remoteNotif != null) {
-              val syncedCfg = repo.loadCachedGlobalConfig()
-              if (syncedCfg != globalConfigFlow.value) {
-                globalConfigFlow.value = syncedCfg
-              }
+            val syncedCfg = repo.loadCachedGlobalConfig()
+            if (syncedCfg != globalConfigFlow.value) {
+              globalConfigFlow.value = syncedCfg
+              applyTerminalBufferConfig(syncedCfg)
+            }
+            val syncedPost = repo.loadCachedVipFreePost()
+            if (syncedPost != vipFreePostFlow.value) {
+              vipFreePostFlow.value = syncedPost
             }
             return@launch
           }

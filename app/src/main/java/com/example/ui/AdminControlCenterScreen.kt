@@ -62,7 +62,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.firebase.AdminLockoutRecord
-import com.example.firebase.AdminVaultSecretsStatus
 import com.example.firebase.AppUserRecord
 import com.example.firebase.BlockedDeviceRecord
 import com.example.firebase.GlobalAppConfigRecord
@@ -104,10 +103,6 @@ internal fun AdminControlCenterScreen(
   isPasswordChanging: Boolean,
   passwordChangeError: String?,
   passwordChangeSuccess: String?,
-  vaultSecretsStatus: AdminVaultSecretsStatus,
-  isVaultSecretsSaving: Boolean,
-  vaultSecretsError: String?,
-  vaultSecretsSuccess: String?,
   vercelAdminSecrets: VercelAdminSecrets,
   vercelVerifyInProgress: Boolean,
   vercelVerifyMessage: String?,
@@ -118,14 +113,12 @@ internal fun AdminControlCenterScreen(
   onClearNotice: () -> Unit,
   onClearPasswordMessages: () -> Unit,
   onChangeOnlinePassword: (currentPassword: String, newPassword: String, confirmPassword: String) -> Unit,
-  onSaveVaultPasswords: (freePassword: String, vipPassword: String, vercelAdminSecret: String) -> Unit,
   onVerifyVercelEndpoint: (rawUrl: String, hmacSecret: String, requestPass: String, adminSecret: String, masterKey: String) -> Unit,
   onSaveVercelDraft: (rawUrl: String, hmacSecret: String, requestPass: String, adminSecret: String, masterKey: String, usingBuiltinPassport: Boolean) -> Unit,
   onResetVercelToBuiltinPassport: (currentUrl: String) -> Unit,
   onClearVercelVerifyMessages: () -> Unit,
   onPinCurrentApkSignature: () -> Unit,
   onClearPinnedSignatures: () -> Unit,
-  onClearVaultSecretMessages: () -> Unit,
   onPickPyLockUri: (android.net.Uri) -> Unit,
   onEncryptPyLockScript: (mode: PyLockPasswordMode, customPassword: String, keepExactName: Boolean, validityDays: Int) -> Unit,
   onUnlockLockedFile: (mode: PyLockPasswordMode, customPassword: String) -> Unit,
@@ -151,8 +144,6 @@ internal fun AdminControlCenterScreen(
   onDeleteTamperAlert: (String) -> Unit,
   onUpdateGlobalConfig: (GlobalAppConfigRecord) -> Unit,
   onResetGlobalConfig: () -> Unit,
-  onSaveRailwayConfig: (runnerUrl: String, runnerImage: String, runnerRepo: String) -> Unit,
-  onDisconnectRailwaySession: () -> Unit,
   onBack: () -> Unit,
 ) {
   BackHandler(onBack = onBack)
@@ -570,7 +561,6 @@ internal fun AdminControlCenterScreen(
               onShowNotice = onShowNotice,
             )
             5 -> AdminFileLockTab(
-              vaultSecretsStatus = vaultSecretsStatus,
               pyLockState = pyLockState,
               onPickFileUri = onPickPyLockUri,
               onLockSelectedFile = onEncryptPyLockScript,
@@ -578,7 +568,6 @@ internal fun AdminControlCenterScreen(
               onDirectDownload = onDirectDownloadPyLock,
               onClearTool = onClearPyLockTool,
               onClearMessages = onClearPyLockMessages,
-              onOpenSecurityTab = { selectedTab = 6 },
               onShowNotice = onShowNotice,
             )
             6 -> AdminSecurityTab(
@@ -591,10 +580,6 @@ internal fun AdminControlCenterScreen(
               isPasswordChanging = isPasswordChanging,
               passwordChangeError = passwordChangeError,
               passwordChangeSuccess = passwordChangeSuccess,
-              vaultSecretsStatus = vaultSecretsStatus,
-              isVaultSecretsSaving = isVaultSecretsSaving,
-              vaultSecretsError = vaultSecretsError,
-              vaultSecretsSuccess = vaultSecretsSuccess,
               vercelAdminSecrets = vercelAdminSecrets,
               vercelVerifyInProgress = vercelVerifyInProgress,
               vercelVerifyMessage = vercelVerifyMessage,
@@ -602,17 +587,13 @@ internal fun AdminControlCenterScreen(
               currentSigningCertSha256 = currentSigningCertSha256,
               onClearPasswordMessages = onClearPasswordMessages,
               onChangeOnlinePassword = onChangeOnlinePassword,
-              onSaveVaultPasswords = onSaveVaultPasswords,
               onVerifyVercelEndpoint = onVerifyVercelEndpoint,
               onSaveVercelDraft = onSaveVercelDraft,
               onResetVercelToBuiltinPassport = onResetVercelToBuiltinPassport,
               onClearVercelVerifyMessages = onClearVercelVerifyMessages,
               onPinCurrentApkSignature = onPinCurrentApkSignature,
               onClearPinnedSignatures = onClearPinnedSignatures,
-              onClearVaultSecretMessages = onClearVaultSecretMessages,
               onOpenFileLockTab = { selectedTab = 5 },
-              onSaveRailwayConfig = onSaveRailwayConfig,
-              onDisconnectRailwaySession = onDisconnectRailwaySession,
               onShowNotice = onShowNotice,
               onSignOutAdmin = onSignOutAdmin,
             )
