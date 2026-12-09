@@ -529,7 +529,7 @@ class PyRunnerViewModel(
           currentSigningCertSha256 = currentSigningCertSha256,
           permanentLockReason = IntegrityGuard.permanentLockReason.value,
           isTopNotificationDismissed = (savedDismissedSig != null && savedDismissedSig == initSig),
-          isGatewayConnected = initVip.isAdmin || repo.isWatchdogCooldownActive(initVip.vipActive),
+          isGatewayConnected = false,
           railwayUiState = initRailway,
         )
       },
@@ -540,8 +540,7 @@ class PyRunnerViewModel(
     applyTerminalBufferConfig(globalConfigFlow.value)
     val initialLocalVip = repo.loadCurrentLocalVipAccess(deviceShieldId, deviceName)
     applyVerifiedVipState(initialLocalVip)
-    isGatewayConnectedFlow.value =
-      initialLocalVip.isAdmin || repo.isWatchdogCooldownActive(initialLocalVip.vipActive)
+    isGatewayConnectedFlow.value = false
     val savedRailway = repo.loadRailwaySession()
     if (savedRailway != null && savedRailway.modulesReady) {
       railwayUiFlow.value = RailwayUiSnapshot(
@@ -986,7 +985,10 @@ class PyRunnerViewModel(
           syncNormalUserFromVercelAndApply()
         }
         lastForegroundSyncMs = System.currentTimeMillis()
-        launchGatewayVerification(stopSessionOnFailure = isRunnerSessionCurrentlyActive())
+        launchGatewayVerification(
+          stopSessionOnFailure = isRunnerSessionCurrentlyActive(),
+          forceBypassCooldown = true,
+        )
         return@launch
       }
 
@@ -1002,7 +1004,7 @@ class PyRunnerViewModel(
 
       lastForegroundSyncMs = System.currentTimeMillis()
       if (isAdmin) {
-        isGatewayConnectedFlow.value = true
+        refreshAdminGatewayLiveStatus()
         repo.registerUserCheckInIfNeeded(
           deviceId = deviceShieldId,
           deviceName = deviceName,
@@ -1017,8 +1019,17 @@ class PyRunnerViewModel(
         adminTamperAlertsFlow.value = alerts
         maybeNotifyAdminOfUnreadTamperAlerts(alerts)
       } else {
-        launchGatewayVerification(stopSessionOnFailure = isRunnerSessionCurrentlyActive())
+        launchGatewayVerification(
+          stopSessionOnFailure = isRunnerSessionCurrentlyActive(),
+          forceBypassCooldown = true,
+        )
       }
+    }
+  }
+
+  private fun refreshAdminGatewayLiveStatus() {
+    viewModelScope.launch {
+      isGatewayConnectedFlow.value = repo.pingVercelGatewayLive(deviceShieldId, deviceName)
     }
   }
 
@@ -1038,7 +1049,7 @@ class PyRunnerViewModel(
     }
 
     if (!isAdmin && embeddedGateway) {
-      if (repo.isWatchdogCooldownActive(isVip)) {
+      if (repo.isWatchdogCooldownActive(isVip) && isGatewayConnectedFlow.value) {
         isGatewayConnectedFlow.value = true
       } else {
         isGatewayConnectedFlow.value = false
@@ -1048,14 +1059,14 @@ class PyRunnerViewModel(
     }
 
     if (!isAdmin) {
-      if (repo.isWatchdogCooldownActive(isVip)) {
+      if (repo.isWatchdogCooldownActive(isVip) && isGatewayConnectedFlow.value) {
         isGatewayConnectedFlow.value = true
       } else {
         isGatewayConnectedFlow.value = false
         launchGatewayVerification(stopSessionOnFailure = isRunnerSessionCurrentlyActive())
       }
     } else {
-      isGatewayConnectedFlow.value = true
+      refreshAdminGatewayLiveStatus()
     }
 
     val nowMs = System.currentTimeMillis()
@@ -1595,7 +1606,8 @@ class PyRunnerViewModel(
         blockReason = "",
       )
     }
-    isGatewayConnectedFlow.value = true
+    isGatewayConnectedFlow.value = false
+    refreshAdminGatewayLiveStatus()
     showAdminDialogFlow.value = true
     refreshAdminDashboardData(showNotice = false)
   }
@@ -1758,12 +1770,14 @@ class PyRunnerViewModel(
         )
       }
       if (!res.ok) {
+        isGatewayConnectedFlow.value = false
         vercelVerifyInProgressFlow.value = false
         vercelVerifyOkFlow.value = false
         vercelVerifyMessageFlow.value = res.message
         return@launch
       }
 
+      isGatewayConnectedFlow.value = true
       vercelVerifyMessageFlow.value = "2/4 · SSL/TLS SPKI Pin & Hidden Passport confirmed…"
       vercelVerifyMessageFlow.value = "3/4 · Syncing API & TLS Pin to Firebase and V5 apps…"
       val saveRes = repo.saveVerifiedVercelConfig(
@@ -3049,14 +3063,17 @@ class PyRunnerViewModel(
       status == RunnerStatus.INSTALLING
   }
 
-  private fun launchGatewayVerification(stopSessionOnFailure: Boolean) {
+  private fun launchGatewayVerification(
+    stopSessionOnFailure: Boolean,
+    forceBypassCooldown: Boolean = false,
+  ) {
     val vip = vipStateFlow.value
     val isVip = vip.vipActive
     if (vip.isAdmin) {
-      isGatewayConnectedFlow.value = true
+      refreshAdminGatewayLiveStatus()
       return
     }
-    if (repo.isWatchdogCooldownActive(isVip)) {
+    if (!forceBypassCooldown && repo.isWatchdogCooldownActive(isVip) && isGatewayConnectedFlow.value) {
       isGatewayConnectedFlow.value = true
       return
     }
@@ -3068,7 +3085,7 @@ class PyRunnerViewModel(
       val retryIntervalMs = 3_000L
 
       while (isActive) {
-        if (repo.isWatchdogCooldownActive(isVip)) {
+        if (!forceBypassCooldown && repo.isWatchdogCooldownActive(isVip) && isGatewayConnectedFlow.value) {
           isGatewayConnectedFlow.value = true
           return@launch
         }
@@ -3118,11 +3135,12 @@ class PyRunnerViewModel(
               PythonRuntimeManager.stopSessionDueToWatchdog(app, outcome.reason)
             } else {
               gatewayVerifyJob = null
-              launchGatewayVerification(stopSessionOnFailure = false)
+              launchGatewayVerification(stopSessionOnFailure = false, forceBypassCooldown = true)
             }
             return@launch
           }
           is PostStartWatchdogResult.Unreachable -> {
+            repo.clearWatchdogCooldown()
             isGatewayConnectedFlow.value = false
             val elapsedInWindow = SystemClock.elapsedRealtime() - retryWindowStartMs
             if (elapsedInWindow >= retryWindowMs) {
@@ -3146,10 +3164,10 @@ class PyRunnerViewModel(
     val vip = vipStateFlow.value
     val isVip = vip.vipActive
     if (vip.isAdmin) {
-      isGatewayConnectedFlow.value = true
+      refreshAdminGatewayLiveStatus()
       return
     }
-    if (repo.isWatchdogCooldownActive(isVip)) {
+    if (repo.isWatchdogCooldownActive(isVip) && isGatewayConnectedFlow.value) {
       isGatewayConnectedFlow.value = true
       return
     }

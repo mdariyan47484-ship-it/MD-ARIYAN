@@ -989,6 +989,41 @@ class VipAndPresenceRepository(
       resolveBuiltinGatewayCredentials() != null
   }
 
+  suspend fun pingVercelGatewayLive(deviceId: String, deviceName: String): Boolean {
+    val config = loadCachedGlobalConfig()
+    val effectiveUrl = resolveEffectiveVercelEndpoint(config)
+    val builtinCreds = resolveBuiltinGatewayCredentials()
+    val effectiveHmac = config.vercelHmacKey.ifBlank { builtinCreds?.hmacSecret.orEmpty() }
+    val effectiveReqPass = config.vercelRequestPass.ifBlank { builtinCreds?.requestPass.orEmpty() }
+    if (effectiveUrl.isBlank() || effectiveHmac.isBlank() || effectiveReqPass.isBlank()) {
+      return false
+    }
+    val effectivePins = resolveEffectiveVercelPins(config, effectiveUrl)
+    val certSha = IntegrityGuard.getSigningCertSha256(appContext)
+    val appVer = BuildConfig.VERSION_NAME.ifBlank { "5.0" }.take(24)
+    val res = VercelApiClient.verifyPreRun(
+      rawUrl = effectiveUrl,
+      certPinsCsv = effectivePins,
+      hmacSecret = effectiveHmac,
+      requestPass = effectiveReqPass,
+      deviceId = deviceId,
+      deviceName = deviceName,
+      mode = "FREE",
+      vipKeyId = "",
+      apkCertSha256 = certSha,
+      appVersion = appVer,
+    )
+    if (res.ok) {
+      if (res.capturedPinsCsv.isNotBlank()) {
+        vaultStore.saveArmedVercelEndpoint(effectiveUrl, res.capturedPinsCsv)
+      }
+      applySyncedRemoteNotif(res.notif)
+      applySyncedAppBundle(res.appSyncConfig, res.appSyncPost)
+      return true
+    }
+    return false
+  }
+
   internal fun resolveEffectiveVercelEndpoint(cfg: GlobalAppConfigRecord): String {
     val embeddedUrl = RuntimeVault.resolveEmbeddedVercelUrl(appContext).orEmpty().trim()
     if (embeddedUrl.isNotBlank()) return embeddedUrl

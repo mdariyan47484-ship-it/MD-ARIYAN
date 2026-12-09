@@ -13,6 +13,7 @@ object RailwayServerGenerator {
   const val FILE_SERVER_PY = "railway_server.py"
   const val FILE_REQUIREMENTS = "requirements.txt"
   const val FILE_DOCKERFILE = "Dockerfile"
+  const val SERVER_REV = 4
 
   private const val B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
@@ -96,6 +97,7 @@ import json
 import os
 import queue
 import re
+import select
 import shutil
 import struct
 import subprocess
@@ -276,6 +278,44 @@ def _unlock_arlock(raw: bytes, secret: str, alt_secret: str = ""):
     return None
 
 
+def _extract_zip_into(workdir: Path, zip_bytes: bytes, secret: str, shield_pwd: str, app_key: bytes, now_ms: int, depth: int = 0):
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+        pwd_candidates = [p.encode("utf-8") for p in (secret, shield_pwd) if p] + [None]
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            rel = info.filename.replace("\\", "/").lstrip("/")
+            if not rel or rel.startswith("__MACOSX/") or ".." in rel.split("/"):
+                continue
+            data = None
+            for cand in pwd_candidates:
+                try:
+                    data = zf.read(info, pwd=cand)
+                    break
+                except Exception:
+                    continue
+            if data is None:
+                return "AUTH_ERROR"
+            out_path = workdir / rel
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            if _is_a9x_v7(data, app_key):
+                st, dec, oname = _unlock_a9x_v7(data, app_key, now_ms)
+                if st != "OK":
+                    return st
+                data = dec
+                if oname:
+                    out_path = out_path.parent / os.path.basename(oname)
+            elif rel.lower().endswith(".py") and b"PYLOCK01" in data:
+                data = _unlock_pylock_script(data, secret, shield_pwd) or data
+            if data.startswith(b"PK\x03\x04") and depth < 2 and out_path.name.lower().endswith(".zip"):
+                st_sub = _extract_zip_into(out_path.parent, data, secret, shield_pwd, app_key, now_ms, depth + 1)
+                if st_sub != "OK":
+                    return st_sub
+                continue
+            out_path.write_bytes(data)
+    return "OK"
+
+
 def _unpack_into_workspace(workdir: Path, payload: bytes, secret: str, shield_pwd: str, app_key: bytes, now_ms: int, orig_filename: str):
     cur = payload
     cur_name = orig_filename or "main.py"
@@ -293,35 +333,7 @@ def _unpack_into_workspace(workdir: Path, payload: bytes, secret: str, shield_pw
         cur_name, cur = res
 
     if cur.startswith(b"PK\x03\x04"):
-        with zipfile.ZipFile(io.BytesIO(cur)) as zf:
-            pwd_candidates = [p.encode("utf-8") for p in (secret, shield_pwd) if p] + [None]
-            for info in zf.infolist():
-                if info.is_dir():
-                    continue
-                rel = info.filename.replace("\\", "/").lstrip("/")
-                if not rel or rel.startswith("__MACOSX/") or ".." in rel.split("/"):
-                    continue
-                data = None
-                for cand in pwd_candidates:
-                    try:
-                        data = zf.read(info, pwd=cand)
-                        break
-                    except Exception:
-                        continue
-                if data is None:
-                    return "AUTH_ERROR"
-                out_path = workdir / rel
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                if _is_a9x_v7(data, app_key):
-                    st, dec, oname = _unlock_a9x_v7(data, app_key, now_ms)
-                    if st != "OK":
-                        return st
-                    data = dec
-                    if oname:
-                        out_path = out_path.parent / os.path.basename(oname)
-                elif rel.lower().endswith(".py") and b"PYLOCK01" in data:
-                    data = _unlock_pylock_script(data, secret, shield_pwd) or data
-                out_path.write_bytes(data)
+        return _extract_zip_into(workdir, cur, secret, shield_pwd, app_key, now_ms, 0)
     else:
         if _is_a9x_v7(cur, app_key):
             st, dec, oname = _unlock_a9x_v7(cur, app_key, now_ms)
@@ -339,7 +351,7 @@ def _unpack_into_workspace(workdir: Path, payload: bytes, secret: str, shield_pw
 
 @app.get("/health")
 def health():
-    return jsonify({"ok": True, "service": "ariyan-glory-railway-runner", "ready": _SETUP_STATE["ready"]})
+    return jsonify({"ok": True, "service": "ariyan-glory-railway-runner", "ready": _SETUP_STATE["ready"], "rev": $SERVER_REV})
 
 
 @app.post("/setup")
@@ -432,15 +444,18 @@ def session_start():
         shutil.rmtree(workdir, ignore_errors=True)
         return jsonify({"ok": False, "status": st, "message": "Session Failed" if st == "EXPIRED" else f"Container status: {st}"}), 200
 
-    if acct_lines:
-        (workdir / "accounts.txt").write_text("\n".join(str(x) for x in acct_lines) + "\n", encoding="utf-8")
-
     candidates = [workdir / "main.py", workdir / "main3.py", workdir / "app.py"]
     py_files = sorted(workdir.rglob("*.py"))
     entry = next((p for p in candidates if p.exists()), py_files[0] if py_files else None)
     if entry is None:
         shutil.rmtree(workdir, ignore_errors=True)
         return jsonify({"ok": False, "status": "ERROR", "message": "No Python entry point found."}), 200
+
+    if acct_lines:
+        acct_txt = "\n".join(str(x) for x in acct_lines) + "\n"
+        (workdir / "accounts.txt").write_text(acct_txt, encoding="utf-8")
+        if entry.parent != workdir:
+            (entry.parent / "accounts.txt").write_text(acct_txt, encoding="utf-8")
 
     sess = {
         "id": sid,
@@ -469,29 +484,83 @@ def session_start():
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
+        bufsize=0,
         env=env,
     )
     if eff_pwd and _is_stealth_py_stub(entry_txt) and proc.stdin:
         try:
-            proc.stdin.write(eff_pwd + "\n")
+            proc.stdin.write((eff_pwd + "\n").encode("utf-8"))
             proc.stdin.flush()
         except Exception:
             pass
     sess["proc"] = proc
 
     def _read_stdout():
+        fd = proc.stdout.fileno()
+        buf = bytearray()
+        last_rx = time.monotonic()
+
+        def _push_line(txt: str):
+            with sess["lock"]:
+                sess["lines"].append(txt)
+                low = txt.lower().strip()
+                if (
+                    txt.rstrip().endswith((":", "?", ">", "]"))
+                    or "enter" in low
+                    or "choose" in low
+                    or "select" in low
+                    or "input" in low
+                    or "type " in low
+                ):
+                    sess["waitingInput"] = True
+                    sess["waitingPrompt"] = txt
+
         try:
-            for raw_line in iter(proc.stdout.readline, ""):
-                line = raw_line.rstrip("\r\n")
-                with sess["lock"]:
-                    sess["lines"].append(line)
-                    low = line.lower()
-                    if line.endswith(":") or line.endswith("?") or "enter" in low or "choose" in low:
-                        sess["waitingInput"] = True
-                        sess["waitingPrompt"] = line
+            while True:
+                rlist, _, _ = select.select([fd], [], [], 0.12)
+                if rlist:
+                    try:
+                        chunk = os.read(fd, 4096)
+                    except OSError:
+                        chunk = b""
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    last_rx = time.monotonic()
+                    while True:
+                        nl_idx = buf.find(b"\n")
+                        if nl_idx == -1:
+                            break
+                        raw_part = bytes(buf[:nl_idx])
+                        del buf[: nl_idx + 1]
+                        if b"\r" in raw_part:
+                            raw_part = raw_part.split(b"\r")[-1]
+                        _push_line(raw_part.decode("utf-8", errors="replace"))
+                else:
+                    if buf and (time.monotonic() - last_rx) >= 0.12:
+                        partial = bytes(buf)
+                        buf.clear()
+                        if b"\r" in partial:
+                            partial = partial.split(b"\r")[-1]
+                        txt = partial.decode("utf-8", errors="replace")
+                        if txt:
+                            _push_line(txt)
+                            with sess["lock"]:
+                                sess["waitingInput"] = True
+                                sess["waitingPrompt"] = txt
+            if buf:
+                partial = bytes(buf)
+                buf.clear()
+                if b"\r" in partial:
+                    partial = partial.split(b"\r")[-1]
+                txt = partial.decode("utf-8", errors="replace")
+                if txt:
+                    _push_line(txt)
         finally:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
             code = proc.wait()
             shutil.rmtree(workdir, ignore_errors=True)
             with sess["lock"]:
@@ -540,7 +609,7 @@ def session_stdin():
     if not sess or not sess["running"] or not sess["proc"] or not sess["proc"].stdin:
         return jsonify({"ok": False})
     try:
-        sess["proc"].stdin.write(cmd + "\n")
+        sess["proc"].stdin.write((cmd + "\n").encode("utf-8"))
         sess["proc"].stdin.flush()
         with sess["lock"]:
             sess["waitingInput"] = False

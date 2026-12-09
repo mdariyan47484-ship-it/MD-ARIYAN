@@ -61,6 +61,12 @@ data class RailwayLogsPage(
   val errorMessage: String = "",
 )
 
+data class RailwayUpgradeOutcome(
+  val ready: Boolean,
+  val upgraded: Boolean = false,
+  val errorMessage: String = "",
+)
+
 object RailwayApiClient {
 
   private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
@@ -250,12 +256,22 @@ object RailwayApiClient {
     UNAVAILABLE,
   }
 
-  private fun probeHealthStateSync(baseUrl: String, railwayToken: String): ProbeHealthState {
+  private data class HealthProbeDetails(
+    val state: ProbeHealthState,
+    val rev: Int = 0,
+    val ready: Boolean = false,
+  )
+
+  private fun probeHealthDetailsSync(baseUrl: String, railwayToken: String): HealthProbeDetails {
     val cleanBase = normalizeRunnerBaseUrl(baseUrl)
-    if (cleanBase.isEmpty()) return ProbeHealthState.UNAVAILABLE
+    if (cleanBase.isEmpty()) return HealthProbeDetails(ProbeHealthState.UNAVAILABLE)
     if (com.example.security.NativeShieldBridge.isRobolectricHost()) {
       robolectricHealthProbeOverride?.let { fn ->
-        return if (fn(cleanBase)) ProbeHealthState.LIVE else ProbeHealthState.UNAVAILABLE
+        return if (fn(cleanBase)) {
+          HealthProbeDetails(ProbeHealthState.LIVE, rev = RailwayServerGenerator.SERVER_REV, ready = true)
+        } else {
+          HealthProbeDetails(ProbeHealthState.UNAVAILABLE)
+        }
       }
     }
     return try {
@@ -270,22 +286,30 @@ object RailwayApiClient {
           val body = resp.body?.string().orEmpty()
           val obj = runCatching { JSONObject(body) }.getOrNull()
           return if (obj?.optBoolean("ok", false) == true) {
-            ProbeHealthState.LIVE
+            HealthProbeDetails(
+              state = ProbeHealthState.LIVE,
+              rev = obj.optInt("rev", 0),
+              ready = obj.optBoolean("ready", false),
+            )
           } else {
-            ProbeHealthState.UNAVAILABLE
+            HealthProbeDetails(ProbeHealthState.UNAVAILABLE)
           }
         }
         if (resp.code == 502 || resp.code == 503 || resp.code == 504) {
-          ProbeHealthState.WAKING
+          HealthProbeDetails(ProbeHealthState.WAKING)
         } else {
-          ProbeHealthState.UNAVAILABLE
+          HealthProbeDetails(ProbeHealthState.UNAVAILABLE)
         }
       }
     } catch (_: java.net.SocketTimeoutException) {
-      ProbeHealthState.WAKING
+      HealthProbeDetails(ProbeHealthState.WAKING)
     } catch (_: Throwable) {
-      ProbeHealthState.UNAVAILABLE
+      HealthProbeDetails(ProbeHealthState.UNAVAILABLE)
     }
+  }
+
+  private fun probeHealthStateSync(baseUrl: String, railwayToken: String): ProbeHealthState {
+    return probeHealthDetailsSync(baseUrl, railwayToken).state
   }
 
   private fun probeHealthSync(baseUrl: String, railwayToken: String): Boolean {
@@ -514,8 +538,8 @@ object RailwayApiClient {
     var lastError = ""
 
     if (projectId.isNotBlank() && serviceId.isNotBlank() && existingDomain.isNotBlank()) {
-      val state = probeHealthStateSync(existingDomain, token)
-      if (state == ProbeHealthState.LIVE || state == ProbeHealthState.WAKING) {
+      val probe = probeHealthDetailsSync(existingDomain, token)
+      if (probe.state == ProbeHealthState.LIVE && probe.rev >= RailwayServerGenerator.SERVER_REV) {
         return ProvisionOutcome(
           projectId = projectId,
           serviceId = serviceId,
@@ -1127,17 +1151,23 @@ object RailwayApiClient {
     // 2. Auto-discovered live or waking service inside user's Railway account
     val discovered = discoverExistingRunnerDomainSync(token, projectsEdges, useProjectHeader = false)
     if (discovered != null) {
-      return@withContext RailwayAccountInfo(
-        ok = true,
-        userId = userId,
-        email = accountEmail,
-        name = accountName,
-        projectId = discovered.first,
-        serviceId = discovered.second,
-        runnerUrl = discovered.third,
-        tokenType = tokenType,
-        newlyProvisioned = false,
-      )
+      val probe = probeHealthDetailsSync(discovered.third, token)
+      val needsUpgrade = (tokenType == "ACCOUNT" || tokenType == "WORKSPACE") &&
+        probe.state == ProbeHealthState.LIVE &&
+        probe.rev < RailwayServerGenerator.SERVER_REV
+      if (!needsUpgrade) {
+        return@withContext RailwayAccountInfo(
+          ok = true,
+          userId = userId,
+          email = accountEmail,
+          name = accountName,
+          projectId = discovered.first,
+          serviceId = discovered.second,
+          runnerUrl = discovered.third,
+          tokenType = tokenType,
+          newlyProvisioned = false,
+        )
+      }
     }
 
     // 3. Auto-provision cloud runner service (or reuse existing project/service without creating duplicates!)
@@ -1204,6 +1234,86 @@ object RailwayApiClient {
     withContext(Dispatchers.IO) {
       probeHealthSync(runnerUrl, railwayToken)
     }
+
+  suspend fun ensureRunnerUpToDateForSession(
+    context: Context,
+    runnerUrl: String,
+    railwayToken: String,
+  ): RailwayUpgradeOutcome = withContext(Dispatchers.IO) {
+    val cleanBase = normalizeRunnerBaseUrl(runnerUrl)
+    if (cleanBase.isEmpty()) {
+      return@withContext RailwayUpgradeOutcome(ready = false, errorMessage = "Server URL is missing or invalid.")
+    }
+    var probe = probeHealthDetailsSync(cleanBase, railwayToken)
+    if (probe.state == ProbeHealthState.WAKING) {
+      val wakeDeadline = System.currentTimeMillis() + 20_000L
+      while (probe.state == ProbeHealthState.WAKING && System.currentTimeMillis() < wakeDeadline) {
+        try {
+          Thread.sleep(2_000L)
+        } catch (_: InterruptedException) {
+          break
+        }
+        probe = probeHealthDetailsSync(cleanBase, railwayToken)
+      }
+    }
+    if (probe.state == ProbeHealthState.LIVE && probe.rev >= RailwayServerGenerator.SERVER_REV) {
+      return@withContext RailwayUpgradeOutcome(ready = true, upgraded = false)
+    }
+    if (probe.state == ProbeHealthState.UNAVAILABLE) {
+      return@withContext RailwayUpgradeOutcome(
+        ready = false,
+        errorMessage = "Cloud server unreachable. Check your connection or verify Railway API.",
+      )
+    }
+    if (probe.state == ProbeHealthState.WAKING) {
+      return@withContext RailwayUpgradeOutcome(
+        ready = false,
+        errorMessage = "Cloud server is waking up. Wait a few seconds and tap START again.",
+      )
+    }
+
+    // Outdated Railway server detected (rev < SERVER_REV): auto-upgrade via user's Railway API token
+    val info = verifyTokenAndResolveRunner(context = context, rawToken = railwayToken)
+    if (!info.ok) {
+      return@withContext RailwayUpgradeOutcome(
+        ready = false,
+        errorMessage = "Cloud runner update required (rev ${probe.rev} < ${RailwayServerGenerator.SERVER_REV}): ${info.errorMessage}",
+      )
+    }
+    val targetUrl = normalizeRunnerBaseUrl(info.runnerUrl).ifBlank { cleanBase }
+    if (!info.newlyProvisioned) {
+      val recheck = probeHealthDetailsSync(targetUrl, railwayToken)
+      return@withContext if (recheck.state == ProbeHealthState.LIVE && recheck.rev >= RailwayServerGenerator.SERVER_REV) {
+        RailwayUpgradeOutcome(ready = true, upgraded = false)
+      } else {
+        RailwayUpgradeOutcome(
+          ready = false,
+          errorMessage = "Cloud runner update required (rev ${recheck.rev} < ${RailwayServerGenerator.SERVER_REV}). Reconnect an Account/Workspace Railway API token.",
+        )
+      }
+    }
+    val deadline = System.currentTimeMillis() + 90_000L
+    while (System.currentTimeMillis() < deadline) {
+      val latest = probeHealthDetailsSync(targetUrl, railwayToken)
+      if (latest.state == ProbeHealthState.LIVE && latest.rev >= RailwayServerGenerator.SERVER_REV) {
+        return@withContext RailwayUpgradeOutcome(ready = true, upgraded = true)
+      }
+      try {
+        Thread.sleep(2_500L)
+      } catch (_: InterruptedException) {
+        break
+      }
+    }
+    val finalProbe = probeHealthDetailsSync(targetUrl, railwayToken)
+    if (finalProbe.state == ProbeHealthState.LIVE && finalProbe.rev >= RailwayServerGenerator.SERVER_REV) {
+      RailwayUpgradeOutcome(ready = true, upgraded = true)
+    } else {
+      RailwayUpgradeOutcome(
+        ready = false,
+        errorMessage = "Cloud runner is still updating (rev ${finalProbe.rev}). Wait 15s and tap START again.",
+      )
+    }
+  }
 
   suspend fun triggerRemoteModuleSetup(
     runnerUrl: String,

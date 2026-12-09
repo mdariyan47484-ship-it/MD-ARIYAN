@@ -915,6 +915,23 @@ object PythonRuntimeManager {
           return
         }
         is PayloadFetchResult.Ready -> {
+          onNotificationUpdate("ARIYAN GLORY PRO", "Checking cloud runner…")
+          val upgradeRes = runBlocking {
+            RailwayApiClient.ensureRunnerUpToDateForSession(
+              context = appCtx,
+              runnerUrl = railwaySession.runnerUrl,
+              railwayToken = railwaySession.apiToken,
+            )
+          }
+          if (!upgradeRes.ready) {
+            appendSystemLine("\u001B[38;5;214m[!] ${upgradeRes.errorMessage}\u001B[0m")
+            _runnerStatus.value = RunnerStatus.ERROR
+            _statusDetail.value = "Update pending"
+            return
+          }
+          if (upgradeRes.upgraded) {
+            appendSystemLine("\u001B[38;5;46m[*] Cloud runner engine updated.\u001B[0m")
+          }
           if (activeSessionToken.get() != token || cancelledSessionToken.get() == token || cloudStopRequested.get()) {
             return
           }

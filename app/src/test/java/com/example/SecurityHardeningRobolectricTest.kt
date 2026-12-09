@@ -1050,6 +1050,7 @@ class SecurityHardeningRobolectricTest {
     assertFalse(lockedPy.contains("getpass"))
     assertTrue(lockedPy.contains("_sl.select([_sy.stdin], [], [], 3.0)"))
     assertTrue(lockedPy.contains("_wipe()"))
+    assertTrue(lockedPy.contains("except SystemExit:\n        raise\n    except Exception:\n        _"))
     assertEquals(t0 + 3L * 86_400_000L, PyLockCipher.extractRailwayA9xExpiryMs(lockedPy))
 
     val unlocked = PyLockCipher.tryUnlockRailwayA9xScript(
@@ -1171,7 +1172,11 @@ class SecurityHardeningRobolectricTest {
     assertTrue(serverPy.contains("_unmask_shield_key"))
     assertTrue(serverPy.contains("_is_stealth_py_stub"))
     assertTrue(serverPy.contains("eff_pwd = shield_pwd or secret"))
-    assertTrue(serverPy.contains("proc.stdin.write(eff_pwd + \"\\n\")"))
+    assertTrue(serverPy.contains("proc.stdin.write((eff_pwd + \"\\n\").encode(\"utf-8\"))"))
+    assertTrue(serverPy.contains("import select"))
+    assertTrue(serverPy.contains("os.read(fd, 4096)"))
+    assertTrue(serverPy.contains("\"rev\": ${RailwayServerGenerator.SERVER_REV}"))
+    assertTrue(serverPy.contains("_extract_zip_into"))
     assertTrue(serverPy.contains("shutil.rmtree(workdir, ignore_errors=True)"))
     assertTrue(serverPy.contains("shutil.rmtree(wd, ignore_errors=True)"))
     assertFalse(serverPy.contains("_check_a9xrw_expired"))
